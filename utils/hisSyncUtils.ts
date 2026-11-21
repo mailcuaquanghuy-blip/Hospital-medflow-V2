@@ -1,5 +1,6 @@
 import { Patient, PatientStatus, BedType, InsuranceLevel } from '../types';
 import { parseCSV } from './csvUtils';
+import { getLocalDateString } from './timeUtils';
 
 export interface HisIncomingPatient {
   code: string;
@@ -16,8 +17,27 @@ export interface HisIncomingPatient {
   note?: string;
 }
 
+export type HisSyncFieldKey =
+  | 'code'
+  | 'name'
+  | 'yob'
+  | 'bedNumber'
+  | 'admissionDate'
+  | 'admissionTime'
+  | 'insuranceLevel';
+
+export const HIS_SYNC_FIELD_OPTIONS: { key: HisSyncFieldKey; label: string }[] = [
+  { key: 'code', label: 'Mã bệnh án' },
+  { key: 'name', label: 'Họ tên' },
+  { key: 'yob', label: 'Năm sinh' },
+  { key: 'bedNumber', label: 'Số giường' },
+  { key: 'admissionDate', label: 'Ngày vào' },
+  { key: 'admissionTime', label: 'Giờ vào' },
+  { key: 'insuranceLevel', label: 'Mức BHYT' }
+];
+
 export interface HisSyncFieldDiff {
-  field: 'code' | 'name' | 'yob' | 'bedNumber' | 'admissionDate' | 'admissionTime' | 'insuranceLevel';
+  field: HisSyncFieldKey;
   label: string;
   oldValue: string;
   newValue: string;
@@ -28,6 +48,8 @@ export interface HisMismatchItem {
   patientId: string;
   existingPatient: Patient;
   matchedBy: 'CODE' | 'TEMP_CODE_NAME_YOB' | 'NAME_YOB_CODE_MISMATCH';
+  isDischargedOnDate?: boolean;
+  dischargeDateDisplay?: string;
   // Editable target values (initially populated from HIS, or existing when HIS omitted)
   code: string;
   name: string;
@@ -38,6 +60,7 @@ export interface HisMismatchItem {
   insuranceLevel: InsuranceLevel;
   diffs: HisSyncFieldDiff[];
   synced?: boolean;
+  partialSyncedLabels?: string[];
 }
 
 export interface HisNewPatientItem {
@@ -64,6 +87,8 @@ export interface HisMatchedItem {
   bedNumber: string;
   yob: string;
   insuranceLevel: InsuranceLevel;
+  isDischargedOnDate?: boolean;
+  dischargeDateDisplay?: string;
 }
 
 export interface HisComparisonResult {
@@ -225,20 +250,59 @@ export const normalizeIncomingTime = (raw?: string): string => {
   return '';
 };
 
+export function isPatientActiveOrDischargedOnDate(
+  p: Patient,
+  targetDeptId: string,
+  activeDate?: string
+): { included: boolean; isDischargedOnDate: boolean; dischargeDateStr: string } {
+  if (p.admittedByDeptId !== targetDeptId) {
+    return { included: false, isDischargedOnDate: false, dischargeDateStr: '' };
+  }
+  const effectiveDate = activeDate || getLocalDateString(new Date().toISOString());
+  const isDischarged = p.status === PatientStatus.DISCHARGED;
+  const dischargeDateStr = getLocalDateString(p.dischargeDate);
+
+  if (!isDischarged) {
+    return { included: true, isDischargedOnDate: false, dischargeDateStr };
+  }
+
+  // Bệnh nhân có lịch ra viện vào ngày hôm đó (hoặc ngày sau activeDate) vẫn được xem là đang hiện diện để đối chiếu HIS,
+  // tránh nhận nhầm thành bệnh nhân mới.
+  if (dischargeDateStr && dischargeDateStr >= effectiveDate) {
+    return {
+      included: true,
+      isDischargedOnDate: dischargeDateStr === effectiveDate,
+      dischargeDateStr
+    };
+  }
+
+  return { included: false, isDischargedOnDate: false, dischargeDateStr };
+}
+
 export function compareHisPatientsWithMedFlow(
   incomingList: HisIncomingPatient[],
   allMedflowPatients: Patient[],
-  targetDeptId: string
+  targetDeptId: string,
+  activeDate?: string
 ): HisComparisonResult {
-  const activeInDept = allMedflowPatients.filter(
-    p => p.admittedByDeptId === targetDeptId && p.status === PatientStatus.TREATING
-  );
-  const dischargedCodesInDept = new Set(
-    allMedflowPatients
-      .filter(p => p.admittedByDeptId === targetDeptId && p.status === PatientStatus.DISCHARGED)
-      .map(p => normalizeText(p.code))
-      .filter(Boolean)
-  );
+  const effectiveDate = activeDate || getLocalDateString(new Date().toISOString());
+  const activeInDept: Patient[] = [];
+  const dischargedOnDateIds = new Set<string>();
+  const dischargedBeforeCodesInDept = new Set<string>();
+
+  allMedflowPatients.forEach(p => {
+    if (p.admittedByDeptId !== targetDeptId) return;
+    const statusInfo = isPatientActiveOrDischargedOnDate(p, targetDeptId, effectiveDate);
+    if (statusInfo.included) {
+      activeInDept.push(p);
+      if (p.status === PatientStatus.DISCHARGED) {
+        dischargedOnDateIds.add(p.id);
+      }
+    } else if (p.status === PatientStatus.DISCHARGED) {
+      const c = normalizeText(p.code);
+      if (c) dischargedBeforeCodesInDept.add(c);
+    }
+  });
 
   const byCode = new Map<string, Patient>();
   activeInDept.forEach(p => {
@@ -463,12 +527,19 @@ export function compareHisPatientsWithMedFlow(
 
       // NOTE: Gender, roomNumber, and bedType are intentionally NOT checked/compared per user requirement.
 
+      const isDischargedOnDate = dischargedOnDateIds.has(existing.id);
+      const dischargeDateDisplay = existing.dischargeDate
+        ? `${formatPatientTimeHHmm(existing.dischargeDate)} ${formatPatientDateDdMmYyyy(existing.dischargeDate)}`.trim()
+        : undefined;
+
       if (diffs.length > 0) {
         mismatched.push({
           syncId: `mismatch_${existing.id}_${idx}`,
           patientId: existing.id,
           existingPatient: existing,
           matchedBy,
+          isDischargedOnDate,
+          dischargeDateDisplay,
           code: hisCode || mfCode,
           name: hisName ? (normalizeText(hisName) !== normalizeText(mfName) ? hisName : existing.name) : existing.name,
           yob: hisYob || mfYob,
@@ -486,7 +557,9 @@ export function compareHisPatientsWithMedFlow(
           name: existing.name,
           bedNumber: existing.bedNumber,
           yob: mfYob,
-          insuranceLevel: mfIns
+          insuranceLevel: mfIns,
+          isDischargedOnDate,
+          dischargeDateDisplay
         });
       }
     } else {
@@ -505,12 +578,15 @@ export function compareHisPatientsWithMedFlow(
         admissionTime: hisTime || '08:00',
         insuranceLevel: (hisIns || '100%') as InsuranceLevel,
         note: hisNote,
-        previouslyDischarged: hisCode ? dischargedCodesInDept.has(normalizeText(hisCode)) : false
+        previouslyDischarged: hisCode ? dischargedBeforeCodesInDept.has(normalizeText(hisCode)) : false
       });
     }
   }
 
-  const missingInHis = activeInDept.filter(p => !matchedPatientIds.has(p.id));
+  // Only list TREATING patients (not already discharged today) as missing in HIS
+  const missingInHis = activeInDept.filter(
+    p => !matchedPatientIds.has(p.id) && p.status === PatientStatus.TREATING
+  );
 
   return {
     mismatched,

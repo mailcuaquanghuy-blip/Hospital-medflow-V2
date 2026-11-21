@@ -5,9 +5,14 @@ import {
   HisIncomingPatient,
   HisMismatchItem,
   HisNewPatientItem,
+  HisSyncFieldKey,
+  HIS_SYNC_FIELD_OPTIONS,
   compareHisPatientsWithMedFlow,
+  isPatientActiveOrDischargedOnDate,
   isValidDdMmYyyy,
   ddMmYyyyAndTimeToIso,
+  formatPatientDateDdMmYyyy,
+  formatPatientTimeHHmm,
   normalizeText
 } from '../utils/hisSyncUtils';
 import {
@@ -105,12 +110,32 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
   const [newRows, setNewRows] = useState<HisNewPatientItem[]>([]);
   const [selectedMismatchIds, setSelectedMismatchIds] = useState<Set<string>>(new Set());
   const [selectedNewIds, setSelectedNewIds] = useState<Set<string>>(new Set());
+  const [selectedSyncFields, setSelectedSyncFields] = useState<Set<HisSyncFieldKey>>(
+    () => new Set(HIS_SYNC_FIELD_OPTIONS.map(o => o.key))
+  );
   const [activeSubTab, setActiveSubTab] = useState<SyncSubTab>('MISMATCHED');
 
   const [isSaving, setIsSaving] = useState(false);
   const [isWaitingTimedOut, setIsWaitingTimedOut] = useState(false);
   const [showBridgeGuide, setShowBridgeGuide] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  const toggleSyncField = (field: HisSyncFieldKey) => {
+    setSelectedSyncFields(prev => {
+      const next = new Set(prev);
+      if (next.has(field)) next.delete(field);
+      else next.add(field);
+      return next;
+    });
+  };
+
+  const selectAllSyncFields = () => {
+    setSelectedSyncFields(new Set(HIS_SYNC_FIELD_OPTIONS.map(o => o.key)));
+  };
+
+  const clearAllSyncFields = () => {
+    setSelectedSyncFields(new Set());
+  };
 
   const requestSyncFromExtension = (deptIdToRequest: string, resetCurrentData = false) => {
     if (resetCurrentData) {
@@ -171,13 +196,13 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
     }
   }, [isOpen, incomingBatch]);
 
-  // Compute comparison snapshot when rawIncoming or targetDeptId changes
+  // Compute comparison snapshot when rawIncoming, targetDeptId, or activeDate changes
   const comparison = useMemo(() => {
     if (!rawIncoming) return null;
-    return compareHisPatientsWithMedFlow(rawIncoming, patients, targetDeptId);
-  }, [rawIncoming, targetDeptId, patients]);
+    return compareHisPatientsWithMedFlow(rawIncoming, patients, targetDeptId, activeDate);
+  }, [rawIncoming, targetDeptId, patients, activeDate]);
 
-  // Initialize editable rows once when rawIncoming or targetDeptId changes (keep user's inline edits & synced status)
+  // Initialize editable rows once when rawIncoming, targetDeptId, or activeDate changes
   useEffect(() => {
     if (!rawIncoming) {
       setMismatchedRows([]);
@@ -186,7 +211,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
       setSelectedNewIds(new Set());
       return;
     }
-    const fresh = compareHisPatientsWithMedFlow(rawIncoming, patients, targetDeptId);
+    const fresh = compareHisPatientsWithMedFlow(rawIncoming, patients, targetDeptId, activeDate);
     setMismatchedRows(fresh.mismatched);
     setNewRows(fresh.newPatients);
     setSelectedMismatchIds(new Set(fresh.mismatched.map(m => m.syncId)));
@@ -199,14 +224,19 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
     } else {
       setActiveSubTab('MATCHED');
     }
-  }, [rawIncoming, targetDeptId]);
+  }, [rawIncoming, targetDeptId, activeDate]);
 
   const targetDept = DEPARTMENTS.find(d => d.id === targetDeptId) || currentDept;
 
   const activePatientsInDept = useMemo(
-    () => patients.filter(p => p.admittedByDeptId === targetDeptId && p.status === PatientStatus.TREATING),
-    [patients, targetDeptId]
+    () => patients.filter(p => isPatientActiveOrDischargedOnDate(p, targetDeptId, activeDate).included),
+    [patients, targetDeptId, activeDate]
   );
+  const treatingOnlyCount = useMemo(
+    () => activePatientsInDept.filter(p => p.status === PatientStatus.TREATING).length,
+    [activePatientsInDept]
+  );
+  const dischargedOnDateCount = activePatientsInDept.length - treatingOnlyCount;
 
   // Live validation for New Patients rows
   const validatedNewRows = useMemo(() => {
@@ -245,54 +275,100 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
     });
   }, [newRows, activePatientsInDept]);
 
-  // Live validation for Mismatched rows
+  // Live validation for Mismatched rows (respecting currently selectedSyncFields)
   const validatedMismatchedRows = useMemo(() => {
+    const checkCode = selectedSyncFields.has('code');
+    const checkDate = selectedSyncFields.has('admissionDate');
+    const checkName = selectedSyncFields.has('name');
+
     return mismatchedRows.map((item, idx) => {
+      const effectiveDiffs = item.diffs.filter(d => selectedSyncFields.has(d.field));
+      const hasEffectiveChanges = effectiveDiffs.length > 0;
+
       const trimmedCode = (item.code || '').trim();
       const normCode = normalizeText(trimmedCode);
-      const isCodeMissing = !trimmedCode;
-      const isCodeDupInDb = !item.synced && normCode
+      const isCodeMissing = checkCode && !trimmedCode;
+      const isCodeDupInDb = !item.synced && checkCode && normCode
         ? activePatientsInDept.some(p => p.id !== item.patientId && normalizeText(p.code) === normCode)
         : false;
-      const isCodeDupInBatch = !item.synced && normCode
+      const isCodeDupInBatch = !item.synced && checkCode && normCode
         ? mismatchedRows.some((x, j) => j !== idx && !x.synced && normalizeText(x.code) === normCode)
         : false;
-      const hasCodeError = !item.synced && (isCodeMissing || isCodeDupInDb || isCodeDupInBatch);
-      const isDateValid = item.synced || isValidDdMmYyyy(item.admissionDate);
+      const hasCodeError = !item.synced && checkCode && (isCodeMissing || isCodeDupInDb || isCodeDupInBatch);
+      const isDateValid = item.synced || !checkDate || isValidDdMmYyyy(item.admissionDate);
+      const isNameValid = item.synced || !checkName || !!item.name.trim();
 
       return {
         ...item,
+        effectiveDiffs,
+        hasEffectiveChanges,
         isCodeMissing,
         isCodeDupInDb,
         isCodeDupInBatch,
         hasCodeError,
-        isDateValid
+        isDateValid,
+        isNameValid
       };
     });
-  }, [mismatchedRows, activePatientsInDept]);
+  }, [mismatchedRows, activePatientsInDept, selectedSyncFields]);
+
+  const diffCountsByField = useMemo(() => {
+    const counts: Record<HisSyncFieldKey, number> = {
+      code: 0,
+      name: 0,
+      yob: 0,
+      bedNumber: 0,
+      admissionDate: 0,
+      admissionTime: 0,
+      insuranceLevel: 0
+    };
+    mismatchedRows.forEach(r => {
+      if (r.synced) return;
+      r.diffs.forEach(d => {
+        counts[d.field] = (counts[d.field] || 0) + 1;
+      });
+    });
+    return counts;
+  }, [mismatchedRows]);
 
   if (!isOpen) return null;
 
-  const buildUpdatedPatient = (row: HisMismatchItem): Patient => {
-    const cleanYob = (row.yob || '').replace(/\D/g, '').slice(0, 4);
-    const oldDobParts = (row.existingPatient.dob || '1970-01-01').split('-');
-    const nextDob = cleanYob
-      ? `${cleanYob}-${oldDobParts[1] || '01'}-${oldDobParts[2] || '01'}`
-      : row.existingPatient.dob;
+  const buildUpdatedPatient = (row: HisMismatchItem, fields: Set<HisSyncFieldKey>): Patient => {
+    let nextDob = row.existingPatient.dob;
+    if (fields.has('yob')) {
+      const cleanYob = (row.yob || '').replace(/\D/g, '').slice(0, 4);
+      const oldDobParts = (row.existingPatient.dob || '1970-01-01').split('-');
+      if (cleanYob) {
+        nextDob = `${cleanYob}-${oldDobParts[1] || '01'}-${oldDobParts[2] || '01'}`;
+      }
+    }
+
+    let nextAdmissionDate = row.existingPatient.admissionDate;
+    if (fields.has('admissionDate') || fields.has('admissionTime')) {
+      const targetDateStr = fields.has('admissionDate')
+        ? row.admissionDate
+        : (formatPatientDateDdMmYyyy(row.existingPatient.admissionDate) || row.admissionDate);
+      const targetTimeStr = fields.has('admissionTime')
+        ? row.admissionTime
+        : (formatPatientTimeHHmm(row.existingPatient.admissionDate) || row.admissionTime);
+      nextAdmissionDate = ddMmYyyyAndTimeToIso(
+        targetDateStr,
+        targetTimeStr,
+        row.existingPatient.admissionDate
+      );
+    }
 
     return {
       ...row.existingPatient,
-      code: row.code.trim(),
-      name: row.name.trim() || row.existingPatient.name,
+      code: fields.has('code') ? row.code.trim() : row.existingPatient.code,
+      name: fields.has('name') ? (row.name.trim() || row.existingPatient.name) : row.existingPatient.name,
       dob: nextDob,
-      bedNumber: (row.bedNumber || '').trim(),
-      insuranceLevel: row.insuranceLevel || row.existingPatient.insuranceLevel || '100%',
-      admissionDate: ddMmYyyyAndTimeToIso(
-        row.admissionDate,
-        row.admissionTime,
-        row.existingPatient.admissionDate
-      )
-      // gender, roomNumber, and bedType intentionally preserved untouched from existingPatient
+      bedNumber: fields.has('bedNumber') ? (row.bedNumber || '').trim() : row.existingPatient.bedNumber,
+      insuranceLevel: fields.has('insuranceLevel')
+        ? (row.insuranceLevel || row.existingPatient.insuranceLevel || '100%')
+        : (row.existingPatient.insuranceLevel || '100%'),
+      admissionDate: nextAdmissionDate
+      // gender, roomNumber, bedType, status, dischargeDate intentionally preserved untouched
     };
   };
 
@@ -318,10 +394,15 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
   };
 
   const handleSyncMismatchedItems = async (itemsToSync: typeof validatedMismatchedRows) => {
-    const pending = itemsToSync.filter(i => !i.synced);
+    if (selectedSyncFields.size === 0) {
+      alert('Vui lòng tích chọn ít nhất 1 mục thông tin cần đồng bộ (ví dụ: Mã bệnh án, Mức BHYT...).');
+      return;
+    }
+
+    const pending = itemsToSync.filter(i => !i.synced && i.hasEffectiveChanges);
     if (pending.length === 0) return;
 
-    const bad = pending.find(i => i.hasCodeError || !i.isDateValid || !i.name.trim());
+    const bad = pending.find(i => i.hasCodeError || !i.isDateValid || !i.isNameValid);
     if (bad) {
       alert(`Vui lòng kiểm tra lại dòng bệnh nhân "${bad.name || bad.code}": thiếu/trùng mã bệnh án hoặc sai định dạng ngày (dd/mm/yyyy).`);
       return;
@@ -329,14 +410,40 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
 
     setIsSaving(true);
     try {
-      const updatedPatients = pending.map(buildUpdatedPatient);
+      const updatedPatients = pending.map(row => buildUpdatedPatient(row, selectedSyncFields));
+      const updatedById = new Map(updatedPatients.map(p => [p.id, p]));
       const ok = await onApplyBatchPatients(updatedPatients);
       if (ok) {
-        const syncedSet = new Set(pending.map(i => i.syncId));
-        setMismatchedRows(prev => prev.map(r => syncedSet.has(r.syncId) ? { ...r, synced: true } : r));
+        const syncedLabelsThisRound = HIS_SYNC_FIELD_OPTIONS
+          .filter(o => selectedSyncFields.has(o.key))
+          .map(o => o.label);
+
+        const fullySyncedIds = new Set<string>();
+        setMismatchedRows(prev =>
+          prev.map(r => {
+            const updatedP = updatedById.get(r.patientId);
+            if (!updatedP) return r;
+            const remainingDiffs = r.diffs.filter(d => !selectedSyncFields.has(d.field));
+            const appliedLabels = r.diffs
+              .filter(d => selectedSyncFields.has(d.field))
+              .map(d => d.label);
+            const mergedLabels = Array.from(
+              new Set([...(r.partialSyncedLabels || []), ...(appliedLabels.length > 0 ? appliedLabels : syncedLabelsThisRound)])
+            );
+            const isDone = remainingDiffs.length === 0;
+            if (isDone) fullySyncedIds.add(r.syncId);
+            return {
+              ...r,
+              existingPatient: updatedP,
+              diffs: remainingDiffs,
+              synced: isDone,
+              partialSyncedLabels: mergedLabels
+            };
+          })
+        );
         setSelectedMismatchIds(prev => {
           const next = new Set(prev);
-          pending.forEach(i => next.delete(i.syncId));
+          fullySyncedIds.forEach(id => next.delete(id));
           return next;
         });
         onSyncCompleted?.({ updatedCount: updatedPatients.length, addedCount: 0, deptId: targetDeptId });
@@ -385,11 +492,13 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
   };
 
   const pendingMismatchCount = validatedMismatchedRows.filter(r => !r.synced).length;
+  const syncablePendingMismatches = validatedMismatchedRows.filter(r => !r.synced && r.hasEffectiveChanges);
+  const selectedSyncableMismatches = syncablePendingMismatches.filter(r => selectedMismatchIds.has(r.syncId));
+
   const pendingNewCount = validatedNewRows.filter(r => !r.added).length;
-  const selectedPendingMismatches = validatedMismatchedRows.filter(r => !r.synced && selectedMismatchIds.has(r.syncId));
   const selectedPendingNews = validatedNewRows.filter(r => !r.added && selectedNewIds.has(r.syncId));
 
-  const allPendingMismatchesSelected = pendingMismatchCount > 0 && selectedPendingMismatches.length === pendingMismatchCount;
+  const allPendingMismatchesSelected = pendingMismatchCount > 0 && validatedMismatchedRows.filter(r => !r.synced).every(r => selectedMismatchIds.has(r.syncId));
   const allPendingNewsSelected = pendingNewCount > 0 && selectedPendingNews.length === pendingNewCount;
 
   const updateMismatchField = (syncId: string, field: keyof HisMismatchItem, value: any) => {
@@ -434,7 +543,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                 </select>
                 {targetDept && (
                   <span className="text-[11px] text-slate-400">
-                    ({activePatientsInDept.length} BN đang điều trị trên MedFlow)
+                    ({treatingOnlyCount} đang ĐT{dischargedOnDateCount > 0 ? ` + ${dischargedOnDateCount} ra viện hôm nay` : ''} trên MedFlow)
                   </span>
                 )}
               </p>
@@ -648,13 +757,13 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
 
             {/* SUB-TAB 1: MISMATCHED */}
             {activeSubTab === 'MISMATCHED' && (
-              <div className="flex-1 flex flex-col min-h-0 space-y-3">
+              <div className="flex-1 flex flex-col min-h-0 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-amber-50 border border-amber-200/80 shrink-0">
                   <div className="text-xs text-amber-900 font-semibold flex items-center gap-2">
                     <AlertTriangle size={16} className="text-amber-600 shrink-0" />
                     {pendingMismatchCount > 0 ? (
                       <span>
-                        Có <strong>{pendingMismatchCount}</strong> bệnh nhân đang sai lệch thông tin giữa VNPT-HIS và MedFlow. Bạn có thể sửa trực tiếp trên bảng và đồng bộ từng người hoặc tất cả.
+                        Có <strong>{pendingMismatchCount}</strong> bệnh nhân đang sai lệch thông tin giữa VNPT-HIS và MedFlow. Tích chọn các mục cần đồng bộ bên dưới rồi bấm cập nhật.
                       </span>
                     ) : (
                       <span className="text-emerald-700 font-bold">Tất cả các sai lệch đã được đồng bộ xong!</span>
@@ -664,27 +773,90 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        disabled={isSaving || selectedPendingMismatches.length === 0}
-                        onClick={() => handleSyncMismatchedItems(selectedPendingMismatches)}
+                        disabled={isSaving || selectedSyncFields.size === 0 || selectedSyncableMismatches.length === 0}
+                        onClick={() => handleSyncMismatchedItems(selectedSyncableMismatches)}
                         className={`px-3.5 py-2 rounded-xl text-xs font-black transition-all ${
-                          selectedPendingMismatches.length > 0 && !isSaving
+                          selectedSyncFields.size > 0 && selectedSyncableMismatches.length > 0 && !isSaving
                             ? 'bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 cursor-pointer shadow-xs'
                             : 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed'
                         }`}
                       >
-                        Đồng bộ đã chọn ({selectedPendingMismatches.length})
+                        Đồng bộ đã chọn ({selectedSyncableMismatches.length})
                       </button>
                       <button
                         type="button"
-                        disabled={isSaving}
-                        onClick={() => handleSyncMismatchedItems(validatedMismatchedRows.filter(r => !r.synced))}
-                        className="px-4 py-2 rounded-xl text-xs font-black bg-amber-600 hover:bg-amber-700 text-white shadow-sm cursor-pointer transition-all"
+                        disabled={isSaving || selectedSyncFields.size === 0 || syncablePendingMismatches.length === 0}
+                        onClick={() => handleSyncMismatchedItems(syncablePendingMismatches)}
+                        className={`px-4 py-2 rounded-xl text-xs font-black transition-all ${
+                          selectedSyncFields.size > 0 && syncablePendingMismatches.length > 0 && !isSaving
+                            ? 'bg-amber-600 hover:bg-amber-700 text-white shadow-sm cursor-pointer'
+                            : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                        }`}
                       >
-                        Đồng bộ tất cả thay đổi ({pendingMismatchCount})
+                        Đồng bộ tất cả thay đổi ({syncablePendingMismatches.length})
                       </button>
                     </div>
                   )}
                 </div>
+
+                {/* Selective Field Toggles */}
+                {pendingMismatchCount > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-slate-500 mr-1">
+                        Chọn mục đồng bộ:
+                      </span>
+                      {HIS_SYNC_FIELD_OPTIONS.map(opt => {
+                        const checked = selectedSyncFields.has(opt.key);
+                        const diffCount = diffCountsByField[opt.key] || 0;
+                        return (
+                          <label
+                            key={opt.key}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-bold cursor-pointer select-none transition-all ${
+                              checked
+                                ? 'bg-sky-50 border-sky-300 text-sky-900'
+                                : 'bg-white border-slate-200 text-slate-400 hover:border-slate-300'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleSyncField(opt.key)}
+                              className="w-3.5 h-3.5 rounded accent-sky-600 cursor-pointer"
+                            />
+                            <span>{opt.label}</span>
+                            {diffCount > 0 && (
+                              <span
+                                className={`text-[10px] font-mono font-black px-1 rounded ${
+                                  checked ? 'bg-sky-200/70 text-sky-900' : 'bg-slate-100 text-slate-400'
+                                }`}
+                              >
+                                {diffCount}
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] font-bold shrink-0">
+                      <button
+                        type="button"
+                        onClick={selectAllSyncFields}
+                        className="text-sky-700 hover:underline cursor-pointer"
+                      >
+                        Chọn tất cả
+                      </button>
+                      <span className="text-slate-300">|</span>
+                      <button
+                        type="button"
+                        onClick={clearAllSyncFields}
+                        className="text-slate-500 hover:text-slate-800 hover:underline cursor-pointer"
+                      >
+                        Bỏ chọn hết
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {validatedMismatchedRows.length === 0 ? (
                   <div className="flex-1 flex flex-col items-center justify-center py-12 text-slate-400 border border-slate-100 rounded-2xl">
@@ -711,13 +883,15 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                             />
                           </th>
                           <th className="p-3 w-[48px] text-center">STT</th>
-                          <th className="p-3 w-[150px]">Mã bệnh án <span className="text-rose-500">*</span></th>
-                          <th className="p-3 w-[210px]">Họ tên bệnh nhân</th>
-                          <th className="p-3 w-[95px] text-center">Năm sinh</th>
-                          <th className="p-3 w-[95px] text-center">Số giường</th>
-                          <th className="p-3 w-[125px] text-center">Ngày vào</th>
-                          <th className="p-3 w-[85px] text-center">Giờ vào</th>
-                          <th className="p-3 w-[100px] text-center">Mức BHYT</th>
+                          <th className={`p-3 w-[150px] ${!selectedSyncFields.has('code') ? 'opacity-45' : ''}`}>
+                            Mã bệnh án {selectedSyncFields.has('code') && <span className="text-rose-500">*</span>}
+                          </th>
+                          <th className={`p-3 w-[210px] ${!selectedSyncFields.has('name') ? 'opacity-45' : ''}`}>Họ tên bệnh nhân</th>
+                          <th className={`p-3 w-[95px] text-center ${!selectedSyncFields.has('yob') ? 'opacity-45' : ''}`}>Năm sinh</th>
+                          <th className={`p-3 w-[95px] text-center ${!selectedSyncFields.has('bedNumber') ? 'opacity-45' : ''}`}>Số giường</th>
+                          <th className={`p-3 w-[125px] text-center ${!selectedSyncFields.has('admissionDate') ? 'opacity-45' : ''}`}>Ngày vào</th>
+                          <th className={`p-3 w-[85px] text-center ${!selectedSyncFields.has('admissionTime') ? 'opacity-45' : ''}`}>Giờ vào</th>
+                          <th className={`p-3 w-[100px] text-center ${!selectedSyncFields.has('insuranceLevel') ? 'opacity-45' : ''}`}>Mức BHYT</th>
                           <th className="p-3 min-w-[230px]">Chi tiết sai lệch (MedFlow → HIS)</th>
                           <th className="p-3 w-[140px] text-center">Thao tác</th>
                         </tr>
@@ -746,7 +920,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                 />
                               </td>
                               <td className="p-2.5 text-center text-xs font-mono text-slate-400">{idx + 1}</td>
-                              <td className="p-2.5">
+                              <td className={`p-2.5 ${!selectedSyncFields.has('code') ? 'opacity-50 bg-slate-50/70' : ''}`} title={!selectedSyncFields.has('code') ? 'Bỏ chọn đồng bộ: giữ nguyên Mã bệnh án hiện tại trên MedFlow' : undefined}>
                                 <input
                                   type="text"
                                   disabled={item.synced}
@@ -755,7 +929,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                   className={`w-full text-xs p-2 border rounded-xl font-mono font-bold text-center outline-none ${
                                     item.hasCodeError
                                       ? 'border-rose-400 bg-rose-50 text-rose-700'
-                                      : hasDiff('code')
+                                      : hasDiff('code') && selectedSyncFields.has('code')
                                       ? 'border-amber-400 bg-amber-50 text-amber-900'
                                       : 'border-slate-200 bg-white text-slate-800'
                                   }`}
@@ -766,14 +940,14 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                   </div>
                                 )}
                               </td>
-                              <td className="p-2.5">
+                              <td className={`p-2.5 ${!selectedSyncFields.has('name') ? 'opacity-50 bg-slate-50/70' : ''}`} title={!selectedSyncFields.has('name') ? 'Bỏ chọn đồng bộ: giữ nguyên Họ tên hiện tại trên MedFlow' : undefined}>
                                 <input
                                   type="text"
                                   disabled={item.synced}
                                   value={item.name}
                                   onChange={e => updateMismatchField(item.syncId, 'name', e.target.value)}
                                   className={`w-full text-xs p-2 border rounded-xl uppercase font-black outline-none ${
-                                    hasDiff('name') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
+                                    hasDiff('name') && selectedSyncFields.has('name') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
                                   }`}
                                 />
                                 {hasDiff('name') && (
@@ -782,14 +956,14 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                   </div>
                                 )}
                               </td>
-                              <td className="p-2.5">
+                              <td className={`p-2.5 ${!selectedSyncFields.has('yob') ? 'opacity-50 bg-slate-50/70' : ''}`} title={!selectedSyncFields.has('yob') ? 'Bỏ chọn đồng bộ: giữ nguyên Năm sinh hiện tại trên MedFlow' : undefined}>
                                 <input
                                   type="number"
                                   disabled={item.synced}
                                   value={item.yob}
                                   onChange={e => updateMismatchField(item.syncId, 'yob', e.target.value)}
                                   className={`w-full text-xs p-2 border rounded-xl font-mono font-bold text-center outline-none ${
-                                    hasDiff('yob') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
+                                    hasDiff('yob') && selectedSyncFields.has('yob') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
                                   }`}
                                 />
                                 {hasDiff('yob') && (
@@ -798,14 +972,14 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                   </div>
                                 )}
                               </td>
-                              <td className="p-2.5">
+                              <td className={`p-2.5 ${!selectedSyncFields.has('bedNumber') ? 'opacity-50 bg-slate-50/70' : ''}`} title={!selectedSyncFields.has('bedNumber') ? 'Bỏ chọn đồng bộ: giữ nguyên Số giường hiện tại trên MedFlow' : undefined}>
                                 <input
                                   type="text"
                                   disabled={item.synced}
                                   value={item.bedNumber}
                                   onChange={e => updateMismatchField(item.syncId, 'bedNumber', e.target.value)}
                                   className={`w-full text-xs p-2 border rounded-xl font-bold text-center outline-none ${
-                                    hasDiff('bedNumber') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
+                                    hasDiff('bedNumber') && selectedSyncFields.has('bedNumber') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
                                   }`}
                                 />
                                 {hasDiff('bedNumber') && (
@@ -814,7 +988,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                   </div>
                                 )}
                               </td>
-                              <td className="p-2.5">
+                              <td className={`p-2.5 ${!selectedSyncFields.has('admissionDate') ? 'opacity-50 bg-slate-50/70' : ''}`} title={!selectedSyncFields.has('admissionDate') ? 'Bỏ chọn đồng bộ: giữ nguyên Ngày vào hiện tại trên MedFlow' : undefined}>
                                 <input
                                   type="text"
                                   disabled={item.synced}
@@ -823,7 +997,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                   className={`w-full text-xs p-2 border rounded-xl font-bold text-center outline-none ${
                                     !item.isDateValid
                                       ? 'border-rose-400 bg-rose-50 text-rose-700'
-                                      : hasDiff('admissionDate')
+                                      : hasDiff('admissionDate') && selectedSyncFields.has('admissionDate')
                                       ? 'border-amber-400 bg-amber-50 text-amber-900'
                                       : 'border-slate-200 bg-white text-slate-800'
                                   }`}
@@ -834,14 +1008,14 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                   </div>
                                 )}
                               </td>
-                              <td className="p-2.5">
+                              <td className={`p-2.5 ${!selectedSyncFields.has('admissionTime') ? 'opacity-50 bg-slate-50/70' : ''}`} title={!selectedSyncFields.has('admissionTime') ? 'Bỏ chọn đồng bộ: giữ nguyên Giờ vào hiện tại trên MedFlow' : undefined}>
                                 <input
                                   type="text"
                                   disabled={item.synced}
                                   value={item.admissionTime}
                                   onChange={e => updateMismatchField(item.syncId, 'admissionTime', e.target.value)}
                                   className={`w-full text-xs p-2 border rounded-xl font-mono font-bold text-center outline-none ${
-                                    hasDiff('admissionTime') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
+                                    hasDiff('admissionTime') && selectedSyncFields.has('admissionTime') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
                                   }`}
                                 />
                                 {hasDiff('admissionTime') && (
@@ -850,13 +1024,13 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                   </div>
                                 )}
                               </td>
-                              <td className="p-2.5">
+                              <td className={`p-2.5 ${!selectedSyncFields.has('insuranceLevel') ? 'opacity-50 bg-slate-50/70' : ''}`} title={!selectedSyncFields.has('insuranceLevel') ? 'Bỏ chọn đồng bộ: giữ nguyên Mức BHYT hiện tại trên MedFlow' : undefined}>
                                 <select
                                   disabled={item.synced}
                                   value={item.insuranceLevel}
                                   onChange={e => updateMismatchField(item.syncId, 'insuranceLevel', e.target.value as InsuranceLevel)}
                                   className={`w-full text-xs p-2 border rounded-xl font-bold outline-none ${
-                                    hasDiff('insuranceLevel') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
+                                    hasDiff('insuranceLevel') && selectedSyncFields.has('insuranceLevel') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
                                   }`}
                                 >
                                   <option value="100%">100%</option>
@@ -872,6 +1046,11 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                               </td>
                               <td className="p-2.5">
                                 <div className="flex flex-col gap-1">
+                                  {item.existingPatient.status === PatientStatus.DISCHARGED && (
+                                    <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-md w-fit">
+                                      {item.isDischargedOnDate ? 'Ra viện hôm nay' : 'Hẹn ra viện'}{item.dischargeDateDisplay ? `: ${item.dischargeDateDisplay}` : ''}
+                                    </span>
+                                  )}
                                   {item.matchedBy === 'TEMP_CODE_NAME_YOB' && (
                                     <span className="inline-flex items-center gap-1 text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-md w-fit">
                                       Khớp Tên + Năm sinh (đổi mã tạm)
@@ -882,14 +1061,30 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                       Khớp thông tin BN (sai Mã bệnh án)
                                     </span>
                                   )}
-                                  {item.diffs.map((d, di) => (
-                                    <div key={di} className="text-[11px] flex items-center gap-1 flex-wrap bg-amber-50/80 border border-amber-200/70 px-2 py-0.5 rounded-lg">
-                                      <span className="font-black text-slate-600">{d.label}:</span>
-                                      <span className="text-rose-600 line-through">{d.oldValue}</span>
-                                      <ArrowRight size={10} className="text-slate-400" />
-                                      <span className="text-emerald-700 font-bold">{d.newValue}</span>
-                                    </div>
-                                  ))}
+                                  {item.partialSyncedLabels && item.partialSyncedLabels.length > 0 && (
+                                    <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md w-fit">
+                                      Đã cập nhật: {item.partialSyncedLabels.join(', ')}
+                                    </span>
+                                  )}
+                                  {item.diffs.map((d, di) => {
+                                    const isEnabled = selectedSyncFields.has(d.field);
+                                    return (
+                                      <div
+                                        key={di}
+                                        className={`text-[11px] flex items-center gap-1 flex-wrap px-2 py-0.5 rounded-lg border ${
+                                          isEnabled
+                                            ? 'bg-amber-50/80 border-amber-200/70'
+                                            : 'bg-slate-50 border-slate-200 text-slate-400 opacity-75'
+                                        }`}
+                                      >
+                                        <span className={`font-black ${isEnabled ? 'text-slate-600' : 'text-slate-400'}`}>{d.label}:</span>
+                                        <span className={isEnabled ? 'text-rose-600 line-through' : 'text-slate-400'}>{d.oldValue}</span>
+                                        <ArrowRight size={10} className="text-slate-400" />
+                                        <span className={isEnabled ? 'text-emerald-700 font-bold' : 'text-slate-400'}>{d.newValue}</span>
+                                        {!isEnabled && <span className="text-[9px] font-bold uppercase text-slate-400 ml-1">(Giữ nguyên)</span>}
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               </td>
                               <td className="p-2.5 text-center">
@@ -897,13 +1092,17 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                   <span className="inline-flex items-center gap-1 text-[11px] font-black text-emerald-700 bg-emerald-100 px-2.5 py-1.5 rounded-xl">
                                     <CheckCircle2 size={13} /> Đã đồng bộ
                                   </span>
+                                ) : !item.hasEffectiveChanges ? (
+                                  <span className="inline-flex items-center justify-center text-[10px] font-bold text-slate-400 bg-slate-100 border border-slate-200 px-2.5 py-1.5 rounded-xl leading-tight">
+                                    Không đổi mục đã chọn
+                                  </span>
                                 ) : (
                                   <button
                                     type="button"
-                                    disabled={isSaving || item.hasCodeError || !item.isDateValid}
+                                    disabled={isSaving || item.hasCodeError || !item.isDateValid || !item.isNameValid}
                                     onClick={() => handleSyncMismatchedItems([item])}
                                     className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all ${
-                                      item.hasCodeError || !item.isDateValid || isSaving
+                                      item.hasCodeError || !item.isDateValid || !item.isNameValid || isSaving
                                         ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
                                         : 'bg-primary text-white hover:bg-primary/90 shadow-xs cursor-pointer'
                                     }`}
@@ -1209,9 +1408,16 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                           <td className="p-3 text-center text-xs font-bold text-indigo-700">{m.bedNumber || '-'}</td>
                           <td className="p-3 text-center text-xs font-bold text-slate-700">{m.insuranceLevel}</td>
                           <td className="p-3 text-center">
-                            <span className="inline-flex items-center gap-1 text-[10px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-1 rounded-lg">
-                              <CheckCircle2 size={11} /> KHỚP DỮ LIỆU
-                            </span>
+                            <div className="flex flex-col items-center gap-1">
+                              <span className="inline-flex items-center gap-1 text-[10px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                                <CheckCircle2 size={11} /> KHỚP DỮ LIỆU
+                              </span>
+                              {m.patient.status === PatientStatus.DISCHARGED && (
+                                <span className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded">
+                                  {m.isDischargedOnDate ? 'Ra viện hôm nay' : 'Hẹn ra viện'}{m.dischargeDateDisplay ? ` (${m.dischargeDateDisplay})` : ''}
+                                </span>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       ))}
