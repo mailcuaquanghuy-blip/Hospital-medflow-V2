@@ -1,6 +1,21 @@
-import { Patient, PatientStatus, BedType, InsuranceLevel } from '../types';
+import {
+  Appointment,
+  AppointmentStatus,
+  BedType,
+  Department,
+  DepartmentType,
+  InsuranceLevel,
+  Patient,
+  PatientStatus,
+  Procedure,
+  ProcedureCategory,
+  Staff,
+} from '../types';
+import { DEPARTMENTS } from '../constants';
 import { parseCSV } from './csvUtils';
-import { getLocalDateString } from './timeUtils';
+import { calculateAge, getLocalDateString, timeStringToMinutes } from './timeUtils';
+import { normalizeMachineCode, normalizeViText } from './hisAuditUtils';
+import { DeviationItem } from './scheduleHistoryUtils';
 
 export interface HisIncomingPatient {
   code: string;
@@ -706,3 +721,477 @@ export function parseHisTextInput(rawText: string): HisIncomingPatient[] {
     note: colMap.note >= 0 ? (r[colMap.note] || '').trim() : ''
   }));
 }
+
+export interface TimelineHisProcedurePayload {
+  appointmentId: string;
+  deptId: string;
+  deptName: string;
+  performingDeptId: string;
+  performingDeptName: string;
+  executionDate: string; // YYYY-MM-DD
+  executionDateDisplay: string; // DD/MM/YYYY
+  date: string;
+  displayDate: string;
+  procedureId: string;
+  procedureName: string;
+  procedureCategory: ProcedureCategory;
+  procedureType: ProcedureCategory;
+  isAdministrative: boolean;
+  isClinical: boolean;
+  patientId: string;
+  patientCode: string;
+  patientName: string;
+  patientGender: string;
+  patientDob: string;
+  patientAge: number | null;
+  bedNumber: string;
+  roomNumber: string;
+  bedType: string;
+  insuranceLevel: string;
+  patientStatus: string;
+  dischargeDate: string | null;
+  startTime: string;
+  endTime: string;
+  durationMinutes: number;
+  machineCode: string;
+  rawMachineId: string;
+  mainStaffId: string;
+  mainStaffName: string;
+  mainStaffRole: string;
+  assistant1Id: string | null;
+  assistant1Name: string;
+  assistant2Id: string | null;
+  assistant2Name: string;
+  notes: string;
+  status: AppointmentStatus;
+}
+
+export interface TimelineHisSyncPayload {
+  type: 'MEDFLOW_SYNC_TIMELINE_PROCEDURES';
+  requestId: string;
+  source: 'MEDFLOW_TIMELINE_BUTTON' | 'EXTENSION_REQUEST';
+  sentAt: string;
+  deptId: string;
+  deptName: string;
+  executionDate: string;
+  executionDateDisplay: string;
+  totalProcedures: number;
+  summaryByCategory: Record<ProcedureCategory, number>;
+  procedures: TimelineHisProcedurePayload[];
+}
+
+const formatIsoToDdMmYyyy = (isoDate: string): string => {
+  const parts = (isoDate || '').split('-');
+  if (parts.length !== 3) return isoDate || '';
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+};
+
+export const resolveTimelineProcedureCategory = (proc?: Procedure): ProcedureCategory => {
+  if (proc?.category) return proc.category;
+  const pNorm = normalizeViText(proc?.name || '');
+  if (
+    pNorm.startsWith('di buong') ||
+    pNorm.startsWith('kham vao vien') ||
+    pNorm.startsWith('kham ra vien') ||
+    pNorm.includes('hanh chinh')
+  ) {
+    return 'Hành chính';
+  }
+  return 'Lâm sàng';
+};
+
+export function buildTimelineHisSyncPayload(params: {
+  currentDept: Department;
+  date: string;
+  appointments: Appointment[];
+  patients: Patient[];
+  staff: Staff[];
+  procedures: Procedure[];
+  requestId?: string;
+  source?: 'MEDFLOW_TIMELINE_BUTTON' | 'EXTENSION_REQUEST';
+}): TimelineHisSyncPayload {
+  const {
+    currentDept,
+    date,
+    appointments,
+    patients,
+    staff,
+    procedures,
+    requestId,
+    source = 'MEDFLOW_TIMELINE_BUTTON',
+  } = params;
+
+  const patientMap = new Map<string, Patient>();
+  patients.forEach(p => patientMap.set(p.id, p));
+  const staffMap = new Map<string, Staff>();
+  staff.forEach(s => staffMap.set(s.id, s));
+  const procMap = new Map<string, Procedure>();
+  procedures.forEach(pr => procMap.set(pr.id, pr));
+  const deptMap = new Map<string, Department>();
+  DEPARTMENTS.forEach(d => deptMap.set(d.id, d));
+
+  const isSupportDept = currentDept.type === DepartmentType.SUPPORT;
+
+  const dayDeptAppts = appointments.filter(a => {
+    if (!a || a.date !== date || a.isDeleted) return false;
+    const proc = procMap.get(a.procedureId);
+    const procDeptId = proc?.deptId || a.deptId;
+    if (isSupportDept) {
+      return procDeptId === currentDept.id || a.deptId === currentDept.id;
+    }
+    if (a.deptId === currentDept.id || procDeptId === currentDept.id) {
+      return true;
+    }
+    const pat = patientMap.get(a.patientId);
+    if (pat && pat.admittedByDeptId === currentDept.id) {
+      const perfDept = deptMap.get(procDeptId);
+      if (perfDept?.type === DepartmentType.SUPPORT || !perfDept) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  const getFirstName = (fullName: string) => {
+    const parts = (fullName || '').trim().split(/\s+/);
+    return parts.length > 0 ? parts[parts.length - 1] : '';
+  };
+
+  const sortedAppts = [...dayDeptAppts].sort((a, b) => {
+    const pA = patientMap.get(a.patientId)?.name || '';
+    const pB = patientMap.get(b.patientId)?.name || '';
+    const fnCmp = getFirstName(pA).localeCompare(getFirstName(pB), 'vi');
+    if (fnCmp !== 0) return fnCmp;
+    const fullCmp = pA.localeCompare(pB, 'vi');
+    if (fullCmp !== 0) return fullCmp;
+    return timeStringToMinutes(a.startTime) - timeStringToMinutes(b.startTime);
+  });
+
+  const executionDateDisplay = formatIsoToDdMmYyyy(date);
+  const summaryByCategory: Record<ProcedureCategory, number> = {
+    'Lâm sàng': 0,
+    'Cận lâm sàng': 0,
+    'Hành chính': 0,
+    'Khác': 0,
+  };
+
+  const mapAppointmentToItem = (appt: Appointment): TimelineHisProcedurePayload => {
+    const pat = patientMap.get(appt.patientId);
+    const proc = procMap.get(appt.procedureId);
+    const mainSt = staffMap.get(appt.staffId);
+    const asst1St = appt.assistant1Id ? staffMap.get(appt.assistant1Id) : undefined;
+    const asst2St = appt.assistant2Id ? staffMap.get(appt.assistant2Id) : undefined;
+    const perfDeptId = proc?.deptId || appt.deptId || currentDept.id;
+    const perfDept = deptMap.get(perfDeptId);
+    const procedureCategory = resolveTimelineProcedureCategory(proc);
+
+    summaryByCategory[procedureCategory] = (summaryByCategory[procedureCategory] || 0) + 1;
+
+    const parsedAge = pat?.dob ? Number(calculateAge(pat.dob)) : NaN;
+    const durationMinutes = Math.max(
+      0,
+      timeStringToMinutes(appt.endTime) - timeStringToMinutes(appt.startTime)
+    );
+    const rawMachineId = appt.assignedMachineId || '';
+    const itemDate = appt.date || date;
+    const itemDateDisplay = formatIsoToDdMmYyyy(itemDate);
+
+    return {
+      appointmentId: appt.id,
+      deptId: currentDept.id,
+      deptName: currentDept.name,
+      performingDeptId: perfDeptId,
+      performingDeptName: perfDept?.name || currentDept.name,
+      executionDate: itemDate,
+      executionDateDisplay: itemDateDisplay,
+      date: itemDate,
+      displayDate: itemDateDisplay,
+      procedureId: appt.procedureId,
+      procedureName: proc?.name || 'Thủ thuật không rõ',
+      procedureCategory,
+      procedureType: procedureCategory,
+      isAdministrative: procedureCategory === 'Hành chính',
+      isClinical: procedureCategory === 'Lâm sàng' || procedureCategory === 'Cận lâm sàng',
+      patientId: appt.patientId,
+      patientCode: pat?.code || '',
+      patientName: pat?.name || 'Không rõ bệnh nhân',
+      patientGender: pat?.gender || '',
+      patientDob: pat?.dob || '',
+      patientAge: !isNaN(parsedAge) ? parsedAge : null,
+      bedNumber: pat?.bedNumber || '',
+      roomNumber: pat?.roomNumber || '',
+      bedType: pat?.bedType || '',
+      insuranceLevel: pat?.insuranceLevel || '',
+      patientStatus: pat?.status || '',
+      dischargeDate: pat?.dischargeDate || null,
+      startTime: appt.startTime,
+      endTime: appt.endTime,
+      durationMinutes,
+      machineCode: normalizeMachineCode(rawMachineId),
+      rawMachineId,
+      mainStaffId: appt.staffId || '',
+      mainStaffName: mainSt?.name || '',
+      mainStaffRole: mainSt?.role || '',
+      assistant1Id: appt.assistant1Id || null,
+      assistant1Name: asst1St?.name || '',
+      assistant2Id: appt.assistant2Id || null,
+      assistant2Name: asst2St?.name || '',
+      notes: appt.notes || '',
+      status: appt.status,
+    };
+  };
+
+  const payloadProcedures: TimelineHisProcedurePayload[] = sortedAppts.map(mapAppointmentToItem);
+
+  return {
+    type: 'MEDFLOW_SYNC_TIMELINE_PROCEDURES',
+    requestId: requestId || `tl_his_${Date.now()}`,
+    source,
+    sentAt: new Date().toISOString(),
+    deptId: currentDept.id,
+    deptName: currentDept.name,
+    executionDate: date,
+    executionDateDisplay,
+    totalProcedures: payloadProcedures.length,
+    summaryByCategory,
+    procedures: payloadProcedures,
+  };
+}
+
+export type DeviationChangedFieldKey =
+  | 'date'
+  | 'time'
+  | 'procedure'
+  | 'mainStaff'
+  | 'assistant1'
+  | 'assistant2'
+  | 'machine';
+
+export interface TimelineDeviationHisSyncItem {
+  appointmentId: string;
+  changeType: 'NEW' | 'MODIFIED' | 'DELETED';
+  changeDetails: string;
+  changedFields: DeviationChangedFieldKey[];
+  executionDate: string;
+  executionDateDisplay: string;
+  procedureName: string;
+  procedureCategory: ProcedureCategory;
+  procedureType: ProcedureCategory;
+  isAdministrative: boolean;
+  isClinical: boolean;
+  patientId: string;
+  patientCode: string;
+  patientName: string;
+  current: TimelineHisProcedurePayload | null;
+  previous: TimelineHisProcedurePayload | null;
+}
+
+export interface TimelineDeviationsHisSyncPayload {
+  type: 'MEDFLOW_SYNC_TIMELINE_DEVIATIONS';
+  requestId: string;
+  source: 'MEDFLOW_DEVIATIONS_BUTTON' | 'EXTENSION_REQUEST';
+  sentAt: string;
+  deptId: string;
+  deptName: string;
+  executionDate: string;
+  executionDateDisplay: string;
+  isExplicitSnapshot: boolean;
+  totalChanges: number;
+  summaryByChangeType: {
+    NEW: number;
+    MODIFIED: number;
+    DELETED: number;
+  };
+  summaryByCategory: Record<ProcedureCategory, number>;
+  changes: TimelineDeviationHisSyncItem[];
+}
+
+export function buildTimelineDeviationsHisSyncPayload(params: {
+  currentDept: Department;
+  date: string;
+  deviations: DeviationItem[];
+  patients: Patient[];
+  staff: Staff[];
+  procedures: Procedure[];
+  isExplicitSnapshot?: boolean;
+  requestId?: string;
+  source?: 'MEDFLOW_DEVIATIONS_BUTTON' | 'EXTENSION_REQUEST';
+}): TimelineDeviationsHisSyncPayload {
+  const {
+    currentDept,
+    date,
+    deviations,
+    patients,
+    staff,
+    procedures,
+    isExplicitSnapshot = false,
+    requestId,
+    source = 'MEDFLOW_DEVIATIONS_BUTTON',
+  } = params;
+
+  const patientMap = new Map<string, Patient>();
+  patients.forEach(p => patientMap.set(p.id, p));
+  const staffMap = new Map<string, Staff>();
+  staff.forEach(s => staffMap.set(s.id, s));
+  const procMap = new Map<string, Procedure>();
+  procedures.forEach(pr => procMap.set(pr.id, pr));
+  const deptMap = new Map<string, Department>();
+  DEPARTMENTS.forEach(d => deptMap.set(d.id, d));
+
+  const mapApptToPayload = (appt?: Appointment): TimelineHisProcedurePayload | null => {
+    if (!appt) return null;
+    const pat = patientMap.get(appt.patientId);
+    const proc = procMap.get(appt.procedureId);
+    const mainSt = staffMap.get(appt.staffId);
+    const asst1St = appt.assistant1Id ? staffMap.get(appt.assistant1Id) : undefined;
+    const asst2St = appt.assistant2Id ? staffMap.get(appt.assistant2Id) : undefined;
+    const perfDeptId = proc?.deptId || appt.deptId || currentDept.id;
+    const perfDept = deptMap.get(perfDeptId);
+    const procedureCategory = resolveTimelineProcedureCategory(proc);
+    const parsedAge = pat?.dob ? Number(calculateAge(pat.dob)) : NaN;
+    const durationMinutes = Math.max(
+      0,
+      timeStringToMinutes(appt.endTime) - timeStringToMinutes(appt.startTime)
+    );
+    const rawMachineId = appt.assignedMachineId || '';
+    const itemDate = appt.date || date;
+    const itemDateDisplay = formatIsoToDdMmYyyy(itemDate);
+
+    return {
+      appointmentId: appt.id,
+      deptId: currentDept.id,
+      deptName: currentDept.name,
+      performingDeptId: perfDeptId,
+      performingDeptName: perfDept?.name || currentDept.name,
+      executionDate: itemDate,
+      executionDateDisplay: itemDateDisplay,
+      date: itemDate,
+      displayDate: itemDateDisplay,
+      procedureId: appt.procedureId,
+      procedureName: proc?.name || 'Thủ thuật không rõ',
+      procedureCategory,
+      procedureType: procedureCategory,
+      isAdministrative: procedureCategory === 'Hành chính',
+      isClinical: procedureCategory === 'Lâm sàng' || procedureCategory === 'Cận lâm sàng',
+      patientId: appt.patientId,
+      patientCode: pat?.code || '',
+      patientName: pat?.name || 'Không rõ bệnh nhân',
+      patientGender: pat?.gender || '',
+      patientDob: pat?.dob || '',
+      patientAge: !isNaN(parsedAge) ? parsedAge : null,
+      bedNumber: pat?.bedNumber || '',
+      roomNumber: pat?.roomNumber || '',
+      bedType: pat?.bedType || '',
+      insuranceLevel: pat?.insuranceLevel || '',
+      patientStatus: pat?.status || '',
+      dischargeDate: pat?.dischargeDate || null,
+      startTime: appt.startTime,
+      endTime: appt.endTime,
+      durationMinutes,
+      machineCode: normalizeMachineCode(rawMachineId),
+      rawMachineId,
+      mainStaffId: appt.staffId || '',
+      mainStaffName: mainSt?.name || '',
+      mainStaffRole: mainSt?.role || '',
+      assistant1Id: appt.assistant1Id || null,
+      assistant1Name: asst1St?.name || '',
+      assistant2Id: appt.assistant2Id || null,
+      assistant2Name: asst2St?.name || '',
+      notes: appt.notes || '',
+      status: appt.status,
+    };
+  };
+
+  const summaryByChangeType = { NEW: 0, MODIFIED: 0, DELETED: 0 };
+  const summaryByCategory: Record<ProcedureCategory, number> = {
+    'Lâm sàng': 0,
+    'Cận lâm sàng': 0,
+    'Hành chính': 0,
+    'Khác': 0,
+  };
+
+  const norm = (val: unknown) => (val === null || val === undefined ? '' : String(val).trim());
+
+  const changes: TimelineDeviationHisSyncItem[] = deviations.map(dev => {
+    const currentPayload = mapApptToPayload(dev.currentAppt);
+    const previousPayload = mapApptToPayload(dev.originalAppt);
+    const refPayload = currentPayload || previousPayload;
+    const pat = patientMap.get(dev.patientId);
+    const execDate = dev.date || refPayload?.executionDate || date;
+    const execDateDisplay = formatIsoToDdMmYyyy(execDate);
+    const procCat: ProcedureCategory = refPayload?.procedureCategory || resolveTimelineProcedureCategory(
+      procMap.get(dev.currentAppt?.procedureId || dev.originalAppt?.procedureId || '')
+    );
+
+    summaryByChangeType[dev.type] = (summaryByChangeType[dev.type] || 0) + 1;
+    summaryByCategory[procCat] = (summaryByCategory[procCat] || 0) + 1;
+
+    const changedFields: DeviationChangedFieldKey[] = [];
+    if (dev.type === 'MODIFIED' && dev.currentAppt && dev.originalAppt) {
+      if (norm(dev.currentAppt.date) !== norm(dev.originalAppt.date)) changedFields.push('date');
+      if (
+        norm(dev.currentAppt.startTime) !== norm(dev.originalAppt.startTime) ||
+        norm(dev.currentAppt.endTime) !== norm(dev.originalAppt.endTime)
+      ) {
+        changedFields.push('time');
+      }
+      if (norm(dev.currentAppt.procedureId) !== norm(dev.originalAppt.procedureId)) {
+        changedFields.push('procedure');
+      }
+      if (norm(dev.currentAppt.staffId) !== norm(dev.originalAppt.staffId)) {
+        changedFields.push('mainStaff');
+      }
+      if (norm(dev.currentAppt.assistant1Id) !== norm(dev.originalAppt.assistant1Id)) {
+        changedFields.push('assistant1');
+      }
+      if (norm(dev.currentAppt.assistant2Id) !== norm(dev.originalAppt.assistant2Id)) {
+        changedFields.push('assistant2');
+      }
+      if (norm(dev.currentAppt.assignedMachineId) !== norm(dev.originalAppt.assignedMachineId)) {
+        changedFields.push('machine');
+      }
+    } else if (dev.type === 'NEW') {
+      changedFields.push('date', 'time', 'procedure', 'mainStaff');
+      if (dev.currentAppt?.assistant1Id) changedFields.push('assistant1');
+      if (dev.currentAppt?.assistant2Id) changedFields.push('assistant2');
+      if (dev.currentAppt?.assignedMachineId) changedFields.push('machine');
+    }
+
+    return {
+      appointmentId: dev.id,
+      changeType: dev.type,
+      changeDetails: dev.changeDetails,
+      changedFields,
+      executionDate: execDate,
+      executionDateDisplay: execDateDisplay,
+      procedureName: refPayload?.procedureName || dev.procedureName,
+      procedureCategory: procCat,
+      procedureType: procCat,
+      isAdministrative: procCat === 'Hành chính',
+      isClinical: procCat === 'Lâm sàng' || procCat === 'Cận lâm sàng',
+      patientId: dev.patientId,
+      patientCode: refPayload?.patientCode || pat?.code || '',
+      patientName: refPayload?.patientName || dev.patientName,
+      current: currentPayload,
+      previous: previousPayload,
+    };
+  });
+
+  return {
+    type: 'MEDFLOW_SYNC_TIMELINE_DEVIATIONS',
+    requestId: requestId || `tl_dev_${Date.now()}`,
+    source,
+    sentAt: new Date().toISOString(),
+    deptId: currentDept.id,
+    deptName: currentDept.name,
+    executionDate: date,
+    executionDateDisplay: formatIsoToDdMmYyyy(date),
+    isExplicitSnapshot,
+    totalChanges: changes.length,
+    summaryByChangeType,
+    summaryByCategory,
+    changes,
+  };
+}
+
+

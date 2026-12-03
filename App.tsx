@@ -4,7 +4,7 @@ import { Staff, Patient, Procedure, Appointment, AppointmentStatus, Department, 
 import { MOCK_STAFF, MOCK_PATIENTS, MOCK_PROCEDURES, DEPARTMENTS, DEFAULT_ADMIN, MOCK_TEMPLATES } from './constants';
 
 import { checkConflict, findAvailableStaffForSlot, calculateAge, timeStringToMinutes, minutesToTimeString, getRoleLabel, formatDate, getAbbreviation, getLocalDateString } from './utils/timeUtils';
-import { setSessionBaseline, saveDeletedSessionAppointment, removeDeletedSessionAppointment, clearDeletedSessionAppointments, clearAllSessionBaselines, getDeletedSessionAppointments, formatDateVi } from './utils/scheduleHistoryUtils';
+import { setSessionBaseline, saveDeletedSessionAppointment, removeDeletedSessionAppointment, clearDeletedSessionAppointments, clearAllSessionBaselines, getDeletedSessionAppointments, formatDateVi, getBaselineAppointments, calculateDeviations } from './utils/scheduleHistoryUtils';
 import { handleFirestoreError, OperationType, subscribeQuotaExceeded, isQuotaExceededState } from './utils/firestoreUtils';
 import { isSupabaseConfigured, fetchSupabaseTable, fetchSupabaseAppointmentsByDate, cacheActiveDateAppointments, resetSupabaseDatabase, fetchScheduleSnapshotsFromSupabase, fetchBackupsFromSupabase } from './utils/supabaseService';
 import { supabase } from './supabaseClient';
@@ -24,7 +24,7 @@ import { AccountManager } from './components/AccountManager';
 import { BackupManager } from './components/BackupManager';
 import { DepartmentBackupModal } from './components/DepartmentBackupModal';
 import { HisSyncModal } from './components/HisSyncModal';
-import { HisIncomingPatient } from './utils/hisSyncUtils';
+import { HisIncomingPatient, buildTimelineHisSyncPayload, buildTimelineDeviationsHisSyncPayload } from './utils/hisSyncUtils';
 import { BatchLoadOptions } from './components/BatchLoadModal';
 import { Button } from './components/Button';
 import { DateTimePicker } from './components/DateTimePicker';
@@ -264,6 +264,27 @@ const App: React.FC = () => {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  const timelineBridgeDataRef = useRef({
+    currentDept,
+    activeDate,
+    appointments,
+    patients,
+    staff,
+    procedures,
+    scheduleSnapshots,
+  });
+  useEffect(() => {
+    timelineBridgeDataRef.current = {
+      currentDept,
+      activeDate,
+      appointments,
+      patients,
+      staff,
+      procedures,
+      scheduleSnapshots,
+    };
+  }, [currentDept, activeDate, appointments, patients, staff, procedures, scheduleSnapshots]);
+
   // Bridge lắng nghe dữ liệu đồng bộ từ Chrome Extension VNPT-HIS
   useEffect(() => {
     const processIncomingSync = (payload: any, replyTarget?: Window | null) => {
@@ -287,6 +308,74 @@ const App: React.FC = () => {
           currentDeptId: currentDept?.id || null,
           currentDeptName: currentDept?.name || null
         }, '*');
+      } catch (e) {}
+    };
+
+    const respondWithTimelineProcedures = (msg: any, replyTarget?: Window | null) => {
+      const ctx = timelineBridgeDataRef.current;
+      const targetDept = msg?.deptId
+        ? DEPARTMENTS.find(d => d.id === msg.deptId) || ctx.currentDept
+        : ctx.currentDept;
+      if (!targetDept) return;
+      const targetDate = msg?.date || msg?.executionDate || ctx.activeDate;
+      const payload = buildTimelineHisSyncPayload({
+        currentDept: targetDept,
+        date: targetDate,
+        appointments: ctx.appointments,
+        patients: ctx.patients,
+        staff: ctx.staff,
+        procedures: ctx.procedures,
+        requestId: msg?.requestId,
+        source: 'EXTENSION_REQUEST',
+      });
+      try {
+        (window as any).__MEDFLOW_LAST_TIMELINE_SYNC__ = payload;
+        (replyTarget || window).postMessage(payload, '*');
+        window.dispatchEvent(new CustomEvent('medflow-sync-timeline-procedures', { detail: payload }));
+      } catch (e) {}
+    };
+
+    const respondWithTimelineDeviations = (msg: any, replyTarget?: Window | null) => {
+      const ctx = timelineBridgeDataRef.current;
+      const targetDept = msg?.deptId
+        ? DEPARTMENTS.find(d => d.id === msg.deptId) || ctx.currentDept
+        : ctx.currentDept;
+      if (!targetDept) return;
+      const targetDate = msg?.date || msg?.executionDate || ctx.activeDate;
+      const deptDayAppts = ctx.appointments.filter(
+        a => a.deptId === targetDept.id && a.date === targetDate && !a.isDeleted
+      );
+      const baseline = getBaselineAppointments(
+        targetDept.id,
+        targetDate,
+        ctx.appointments,
+        ctx.scheduleSnapshots
+      );
+      const deviations = calculateDeviations(
+        deptDayAppts,
+        baseline.baselineAppts,
+        ctx.patients,
+        ctx.procedures,
+        ctx.staff,
+        targetDept.id,
+        targetDate,
+        baseline.isExplicitSnapshot
+      );
+      const payload = buildTimelineDeviationsHisSyncPayload({
+        currentDept: targetDept,
+        date: targetDate,
+        deviations,
+        patients: ctx.patients,
+        staff: ctx.staff,
+        procedures: ctx.procedures,
+        isExplicitSnapshot: baseline.isExplicitSnapshot,
+        requestId: msg?.requestId,
+        source: 'EXTENSION_REQUEST',
+      });
+      try {
+        (window as any).__MEDFLOW_LAST_TIMELINE_DEVIATIONS_SYNC__ = payload;
+        (replyTarget || window).postMessage(payload, '*');
+        window.dispatchEvent(new CustomEvent('medflow-sync-timeline-deviations', { detail: payload }));
       } catch (e) {}
     };
 
@@ -324,6 +413,12 @@ const App: React.FC = () => {
         });
       } else if (msg.type === 'MEDFLOW_SYNC_PATIENTS') {
         processIncomingSync(msg, event.source as Window | null);
+      } else if (msg.type === 'MEDFLOW_REQUEST_TIMELINE_PROCEDURES') {
+        setHisSyncBridgeStatus(prev => ({ ...prev, extensionDetected: true }));
+        respondWithTimelineProcedures(msg, event.source as Window | null);
+      } else if (msg.type === 'MEDFLOW_REQUEST_TIMELINE_DEVIATIONS') {
+        setHisSyncBridgeStatus(prev => ({ ...prev, extensionDetected: true }));
+        respondWithTimelineDeviations(msg, event.source as Window | null);
       }
     };
 
@@ -332,12 +427,26 @@ const App: React.FC = () => {
       processIncomingSync(detail);
     };
 
+    const handleCustomTimelineReqEvent = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      respondWithTimelineProcedures(detail);
+    };
+
+    const handleCustomDeviationsReqEvent = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      respondWithTimelineDeviations(detail);
+    };
+
     (window as any).medflowSyncPatients = (payload: any) => processIncomingSync(payload);
     window.addEventListener('message', handleWindowMessage);
     window.addEventListener('medflow-sync-patients', handleCustomSyncEvent);
+    window.addEventListener('medflow-request-timeline-procedures', handleCustomTimelineReqEvent);
+    window.addEventListener('medflow-request-timeline-deviations', handleCustomDeviationsReqEvent);
     return () => {
       window.removeEventListener('message', handleWindowMessage);
       window.removeEventListener('medflow-sync-patients', handleCustomSyncEvent);
+      window.removeEventListener('medflow-request-timeline-procedures', handleCustomTimelineReqEvent);
+      window.removeEventListener('medflow-request-timeline-deviations', handleCustomDeviationsReqEvent);
       delete (window as any).medflowSyncPatients;
     };
   }, [currentUser, currentDept?.id, currentDept?.name, activeDate]);

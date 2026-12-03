@@ -3,12 +3,81 @@ import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { Staff, Appointment, AppointmentStatus, Procedure, Patient, TimelineViewMode, Department, DepartmentType, UserAccount, UserRole, ScheduleSnapshot, AttendanceRecord, ConflictDetail } from '../types';
 import { BUSINESS_HOURS, DEPARTMENTS } from '../constants';
 import { timeStringToMinutes, minutesToPixels, calculateAge, isInsideOfficeHours, getRoleLabel, minutesToTimeString, checkConflict, getLocalDateString, getPatientDischargeTag } from '../utils/timeUtils';
-import { Zap, User, UserCog, Monitor, Filter, FilterX, Calendar, Bed, Clock, Search, Check, ChevronDown, ChevronUp, Printer, Building2, AlertTriangle, Info, Plus, RefreshCw, FileText, Link2, ArrowUpDown, History, CheckCircle2, BookmarkCheck, Loader2, X, Copy } from 'lucide-react';
+import { Zap, User, UserCog, Monitor, Filter, FilterX, Calendar, Bed, Clock, Search, Check, ChevronDown, ChevronUp, Printer, Building2, AlertTriangle, Info, Plus, RefreshCw, FileText, Link2, ArrowUpDown, History, CheckCircle2, BookmarkCheck, Loader2, X, Copy, Code2 } from 'lucide-react';
 import { downloadCSV, copyTableToClipboard } from '../utils/csvUtils';
-import { getBaselineAppointments, getAllBaselineAppointments, setSessionBaseline, calculateDeviations, DeviationItem } from '../utils/scheduleHistoryUtils';
+import { buildTimelineHisSyncPayload, buildTimelineDeviationsHisSyncPayload, TimelineDeviationsHisSyncPayload } from '../utils/hisSyncUtils';
+import { getBaselineAppointments, getAllBaselineAppointments, setSessionBaseline, calculateDeviations, DeviationItem, formatDateVi } from '../utils/scheduleHistoryUtils';
 import { ScheduleHistoryModal } from './ScheduleHistoryModal';
 import { HisProcedureAuditModal } from './HisProcedureAuditModal';
 import { DateInput } from './DateInput';
+
+const TIMELINE_EXTENSION_SNIPPET = `// Thêm vào content script chạy trên trang MedFlow (manifest.json matches URL MedFlow)
+window.addEventListener('message', (event) => {
+  if (event.source !== window || !event.data) return;
+  if (event.data.type === 'MEDFLOW_SYNC_TIMELINE_PROCEDURES') {
+    const payload = event.data;
+    // payload.executionDate ("YYYY-MM-DD"), payload.executionDateDisplay ("DD/MM/YYYY")
+    // payload.procedures[]: mỗi mục gồm procedureCategory ("Hành chính" | "Lâm sàng" | "Cận lâm sàng" | "Khác"),
+    // isAdministrative, isClinical, executionDate, executionDateDisplay, startTime, endTime,
+    // mainStaffName, assistant1Name, assistant2Name, machineCode, patientCode, patientName...
+    window.postMessage({
+      type: 'MEDFLOW_TIMELINE_HIS_SYNC_ACK',
+      requestId: payload.requestId,
+      message: \`Extension đã nhận \${payload.totalProcedures} thủ thuật ngày \${payload.executionDateDisplay}\`
+    }, '*');
+
+    chrome.runtime.sendMessage({ action: 'SYNC_TIMELINE_PROCEDURES_TO_HIS', payload }, (res) => {
+      if (chrome.runtime.lastError || !res?.ok) {
+        window.postMessage({
+          type: 'MEDFLOW_TIMELINE_HIS_SYNC_ERROR',
+          requestId: payload.requestId,
+          error: res?.error || 'Không thể kết nối tab VNPT-HIS để đồng bộ.'
+        }, '*');
+        return;
+      }
+      window.postMessage({
+        type: 'MEDFLOW_TIMELINE_HIS_SYNC_DONE',
+        requestId: payload.requestId,
+        syncedCount: res.syncedCount ?? payload.totalProcedures,
+        message: res.message || \`Đã đồng bộ xong \${res.syncedCount ?? payload.totalProcedures} thủ thuật lên HIS.\`
+      }, '*');
+    });
+  }
+});`;
+
+const DEVIATIONS_EXTENSION_SNIPPET = `// Thêm vào content script chạy trên trang MedFlow (manifest.json matches URL MedFlow)
+window.addEventListener('message', (event) => {
+  if (event.source !== window || !event.data) return;
+  if (event.data.type === 'MEDFLOW_SYNC_TIMELINE_DEVIATIONS') {
+    const payload = event.data;
+    // payload.executionDateDisplay ("DD/MM/YYYY"), payload.totalChanges
+    // payload.changes[]: mỗi mục gồm changeType ("NEW" | "MODIFIED" | "DELETED"),
+    // changedFields, changeDetails, procedureCategory ("Hành chính" | "Lâm sàng" | ...),
+    // executionDate, executionDateDisplay, current (bản mới), previous (bản cũ)
+    window.postMessage({
+      type: 'MEDFLOW_TIMELINE_DEVIATIONS_SYNC_ACK',
+      requestId: payload.requestId,
+      message: \`Extension đã nhận \${payload.totalChanges} thay đổi ngày \${payload.executionDateDisplay}\`
+    }, '*');
+
+    chrome.runtime.sendMessage({ action: 'SYNC_TIMELINE_DEVIATIONS_TO_HIS', payload }, (res) => {
+      if (chrome.runtime.lastError || !res?.ok) {
+        window.postMessage({
+          type: 'MEDFLOW_TIMELINE_DEVIATIONS_SYNC_ERROR',
+          requestId: payload.requestId,
+          error: res?.error || 'Không thể kết nối tab VNPT-HIS để đồng bộ thay đổi.'
+        }, '*');
+        return;
+      }
+      window.postMessage({
+        type: 'MEDFLOW_TIMELINE_DEVIATIONS_SYNC_DONE',
+        requestId: payload.requestId,
+        syncedCount: res.syncedCount ?? payload.totalChanges,
+        message: res.message || \`Đã đồng bộ xong \${res.syncedCount ?? payload.totalChanges} thay đổi lên HIS.\`
+      }, '*');
+    });
+  }
+});`;
 
 const compareNamesByFirstName = (aName: string, bName: string) => {
   const partsA = aName.trim().split(/\s+/);
@@ -302,6 +371,29 @@ export const Timeline: React.FC<TimelineProps> = ({
   const [isSavingSnapshot, setIsSavingSnapshot] = useState<boolean>(false);
   const [copiedCsv, setCopiedCsv] = useState<boolean>(false);
   const [isHisAuditModalOpen, setIsHisAuditModalOpen] = useState<boolean>(false);
+  const [hisTimelineSyncBanner, setHisTimelineSyncBanner] = useState<{
+    status: 'sent' | 'ack' | 'progress' | 'done' | 'error';
+    requestId: string;
+    totalProcedures: number;
+    executionDateDisplay: string;
+    deptName: string;
+    summaryByCategory: Record<string, number>;
+    message?: string;
+    percent?: number;
+    timedOut?: boolean;
+  } | null>(null);
+  const [showHisExtensionGuide, setShowHisExtensionGuide] = useState<boolean>(false);
+  const [copiedExtensionSnippet, setCopiedExtensionSnippet] = useState<boolean>(false);
+  const [deviationsSyncModalPayload, setDeviationsSyncModalPayload] = useState<TimelineDeviationsHisSyncPayload | null>(null);
+  const [deviationsSyncStatus, setDeviationsSyncStatus] = useState<{
+    status: 'sent' | 'ack' | 'progress' | 'done' | 'error';
+    requestId: string;
+    message?: string;
+    percent?: number;
+    timedOut?: boolean;
+  } | null>(null);
+  const [showDeviationsSnippet, setShowDeviationsSnippet] = useState<boolean>(false);
+  const [copiedDeviationsSnippet, setCopiedDeviationsSnippet] = useState<boolean>(false);
 
   const baselineInfo = useMemo(() => {
     if (!currentDept) return { baselineAppts: [], isExplicitSnapshot: false, snapshotInfo: undefined };
@@ -1205,6 +1297,220 @@ export const Timeline: React.FC<TimelineProps> = ({
     }
   };
 
+  useEffect(() => {
+    const handleExtensionReply = (event: MessageEvent) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== 'object') return;
+
+      if (msg.type === 'MEDFLOW_TIMELINE_HIS_SYNC_ACK') {
+        setHisTimelineSyncBanner(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'ack',
+            timedOut: false,
+            message: msg.message || `Extension đã tiếp nhận ${prev.totalProcedures} thủ thuật và đang đồng bộ với HIS...`,
+          };
+        });
+        setDeviationsSyncStatus(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'ack',
+            timedOut: false,
+            message: msg.message || 'Extension đã tiếp nhận danh sách thay đổi và đang đồng bộ với HIS...',
+          };
+        });
+      } else if (msg.type === 'MEDFLOW_TIMELINE_HIS_SYNC_PROGRESS') {
+        setHisTimelineSyncBanner(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'progress',
+            timedOut: false,
+            percent: typeof msg.percent === 'number' ? msg.percent : prev.percent,
+            message: msg.message || 'Đang đồng bộ thủ thuật sang VNPT-HIS...',
+          };
+        });
+        setDeviationsSyncStatus(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'progress',
+            timedOut: false,
+            percent: typeof msg.percent === 'number' ? msg.percent : prev.percent,
+            message: msg.message || 'Đang đồng bộ thay đổi sang VNPT-HIS...',
+          };
+        });
+      } else if (msg.type === 'MEDFLOW_TIMELINE_HIS_SYNC_DONE') {
+        setHisTimelineSyncBanner(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'done',
+            timedOut: false,
+            percent: 100,
+            message: msg.message || `Đã đồng bộ xong ${msg.syncedCount ?? prev.totalProcedures} thủ thuật với VNPT-HIS.`,
+          };
+        });
+        setDeviationsSyncStatus(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'done',
+            timedOut: false,
+            percent: 100,
+            message: msg.message || `Đã đồng bộ xong ${msg.syncedCount ?? ''} thay đổi với VNPT-HIS.`.trim(),
+          };
+        });
+      } else if (msg.type === 'MEDFLOW_TIMELINE_HIS_SYNC_ERROR') {
+        setHisTimelineSyncBanner(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'error',
+            timedOut: false,
+            message: msg.error || msg.message || 'Extension báo lỗi khi đồng bộ với VNPT-HIS.',
+          };
+        });
+        setDeviationsSyncStatus(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'error',
+            timedOut: false,
+            message: msg.error || msg.message || 'Extension báo lỗi khi đồng bộ thay đổi với VNPT-HIS.',
+          };
+        });
+      } else if (msg.type === 'MEDFLOW_TIMELINE_DEVIATIONS_SYNC_ACK') {
+        setDeviationsSyncStatus(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'ack',
+            timedOut: false,
+            message: msg.message || 'Extension đã tiếp nhận danh sách thay đổi và đang đồng bộ với HIS...',
+          };
+        });
+      } else if (msg.type === 'MEDFLOW_TIMELINE_DEVIATIONS_SYNC_PROGRESS') {
+        setDeviationsSyncStatus(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'progress',
+            timedOut: false,
+            percent: typeof msg.percent === 'number' ? msg.percent : prev.percent,
+            message: msg.message || 'Đang đồng bộ thay đổi sang VNPT-HIS...',
+          };
+        });
+      } else if (msg.type === 'MEDFLOW_TIMELINE_DEVIATIONS_SYNC_DONE') {
+        setDeviationsSyncStatus(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'done',
+            timedOut: false,
+            percent: 100,
+            message: msg.message || `Đã đồng bộ xong ${msg.syncedCount ?? ''} thay đổi với VNPT-HIS.`.trim(),
+          };
+        });
+      } else if (msg.type === 'MEDFLOW_TIMELINE_DEVIATIONS_SYNC_ERROR') {
+        setDeviationsSyncStatus(prev => {
+          if (!prev || (msg.requestId && msg.requestId !== prev.requestId)) return prev;
+          return {
+            ...prev,
+            status: 'error',
+            timedOut: false,
+            message: msg.error || msg.message || 'Extension báo lỗi khi đồng bộ thay đổi với VNPT-HIS.',
+          };
+        });
+      }
+    };
+
+    window.addEventListener('message', handleExtensionReply);
+    return () => window.removeEventListener('message', handleExtensionReply);
+  }, []);
+
+  useEffect(() => {
+    if (!hisTimelineSyncBanner || hisTimelineSyncBanner.status !== 'sent' || hisTimelineSyncBanner.timedOut) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setHisTimelineSyncBanner(prev =>
+        prev && prev.status === 'sent' ? { ...prev, timedOut: true } : prev
+      );
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [hisTimelineSyncBanner]);
+
+  useEffect(() => {
+    if (!deviationsSyncStatus || deviationsSyncStatus.status !== 'sent' || deviationsSyncStatus.timedOut) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setDeviationsSyncStatus(prev =>
+        prev && prev.status === 'sent' ? { ...prev, timedOut: true } : prev
+      );
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [deviationsSyncStatus]);
+
+  const handleSendTimelineToExtension = () => {
+    if (!currentDept) return;
+    const payload = buildTimelineHisSyncPayload({
+      currentDept,
+      date,
+      appointments: allAppointments || appointments,
+      patients,
+      staff,
+      procedures,
+      source: 'MEDFLOW_TIMELINE_BUTTON',
+    });
+
+    try {
+      (window as any).__MEDFLOW_LAST_TIMELINE_SYNC__ = payload;
+      window.postMessage(payload, '*');
+      window.dispatchEvent(new CustomEvent('medflow-sync-timeline-procedures', { detail: payload }));
+    } catch (e) {}
+
+    setHisTimelineSyncBanner({
+      status: 'sent',
+      requestId: payload.requestId,
+      totalProcedures: payload.totalProcedures,
+      executionDateDisplay: payload.executionDateDisplay,
+      deptName: payload.deptName,
+      summaryByCategory: payload.summaryByCategory,
+      timedOut: false,
+    });
+  };
+
+  const handleSyncDeviationsToExtension = () => {
+    if (!currentDept) return;
+    const payload = buildTimelineDeviationsHisSyncPayload({
+      currentDept,
+      date,
+      deviations,
+      patients,
+      staff,
+      procedures,
+      isExplicitSnapshot: baselineInfo.isExplicitSnapshot,
+      source: 'MEDFLOW_DEVIATIONS_BUTTON',
+    });
+
+    try {
+      (window as any).__MEDFLOW_LAST_TIMELINE_DEVIATIONS_SYNC__ = payload;
+      window.postMessage(payload, '*');
+      window.dispatchEvent(new CustomEvent('medflow-sync-timeline-deviations', { detail: payload }));
+    } catch (e) {}
+
+    setDeviationsSyncStatus({
+      status: 'sent',
+      requestId: payload.requestId,
+      timedOut: false,
+    });
+    setDeviationsSyncModalPayload(payload);
+  };
+
   if (viewMode === 'GENERAL') {
     return (
       <div className="flex flex-col h-full bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden">
@@ -1289,6 +1595,34 @@ export const Timeline: React.FC<TimelineProps> = ({
                 <AlertTriangle size={16} />
               </button>
             )}
+
+            {/* Nút Đồng bộ HIS toàn khoa gửi sang Extension */}
+            {currentDept && (
+              <>
+                <div className="w-px h-5 bg-slate-200 mx-0.5 shrink-0" />
+                <button
+                  type="button"
+                  onClick={handleSendTimelineToExtension}
+                  className={`flex items-center gap-1.5 h-9 px-3 border rounded-xl text-xs font-bold transition-all shadow-2xs active:scale-95 cursor-pointer shrink-0 whitespace-nowrap ${
+                    hisTimelineSyncBanner?.status === 'done'
+                      ? 'bg-emerald-600 border-emerald-700 text-white hover:bg-emerald-700'
+                      : hisTimelineSyncBanner?.status === 'error'
+                        ? 'bg-rose-50 border-rose-200 text-rose-700 hover:bg-rose-100'
+                        : 'bg-sky-50 border-sky-200 text-sky-700 hover:bg-sky-100 hover:border-sky-300'
+                  }`}
+                  title={`Bắn toàn bộ thủ thuật ${currentDept.name} ngày ${formatDateVi(date)} (kèm ngày thực hiện & loại thủ thuật) sang Extension đồng bộ HIS`}
+                >
+                  {hisTimelineSyncBanner?.status === 'ack' || hisTimelineSyncBanner?.status === 'progress' ? (
+                    <Loader2 size={15} className="animate-spin" />
+                  ) : hisTimelineSyncBanner?.status === 'done' ? (
+                    <Check size={15} />
+                  ) : (
+                    <Link2 size={15} />
+                  )}
+                  <span>Đồng bộ HIS</span>
+                </button>
+              </>
+            )}
           </div>
 
           {/* Nhóm 3 nút gộp thành 1 cụm chuyển sang bên phải: Lọc biến động, Lịch sử chỉnh sửa, Lưu phiên bản */}
@@ -1358,9 +1692,99 @@ export const Timeline: React.FC<TimelineProps> = ({
                   {isSavingSnapshot ? <Loader2 size={16} className="animate-spin text-sky-600" /> : <BookmarkCheck size={16} className="text-sky-600" />}
                 </button>
               )}
+
+              {/* Vách ngăn */}
+              <div className="w-px h-5 bg-amber-200/80 mx-0.5" />
+
+              {/* Nút Xem thay đổi & Bắn sang Extension đồng bộ HIS */}
+              <button
+                type="button"
+                onClick={handleSyncDeviationsToExtension}
+                className="relative flex items-center justify-center w-9 h-9 rounded-xl text-indigo-700 hover:bg-indigo-100/80 transition-all duration-200 active:scale-95 cursor-pointer"
+                title={`Xem thay đổi thủ thuật và bắn sang Extension đồng bộ HIS${deviations.length > 0 ? ` (${deviations.length} thay đổi)` : ''}`}
+              >
+                <Link2 size={16} className="text-indigo-700" />
+                {deviations.length > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 bg-indigo-600 text-white text-[9px] font-black rounded-full flex items-center justify-center border-2 border-white shadow-2xs">
+                    {deviations.length}
+                  </span>
+                )}
+              </button>
             </div>
           )}
         </div>
+
+        {hisTimelineSyncBanner && (
+          <div className={`px-4 py-2 border-b text-xs flex items-center justify-between gap-3 flex-wrap shrink-0 ${
+            hisTimelineSyncBanner.status === 'done'
+              ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+              : hisTimelineSyncBanner.status === 'error'
+                ? 'bg-rose-50/80 border-rose-200 text-rose-800'
+                : 'bg-sky-50/70 border-sky-200 text-slate-700'
+          }`}>
+            <div className="flex items-center gap-2.5 flex-wrap tabular-nums">
+              <span className="font-bold">
+                {hisTimelineSyncBanner.status === 'done'
+                  ? (hisTimelineSyncBanner.message || `Đã đồng bộ xong ${hisTimelineSyncBanner.totalProcedures} thủ thuật với HIS`)
+                  : hisTimelineSyncBanner.status === 'error'
+                    ? (hisTimelineSyncBanner.message || 'Lỗi đồng bộ với Extension / HIS')
+                    : (hisTimelineSyncBanner.message || `Đã bắn ${hisTimelineSyncBanner.totalProcedures} thủ thuật toàn khoa sang Extension`)}
+              </span>
+              <span className="text-slate-400" aria-hidden="true">·</span>
+              <span className="font-medium text-slate-600">
+                Ngày thực hiện: <strong className="text-slate-900">{hisTimelineSyncBanner.executionDateDisplay}</strong>
+              </span>
+              <span className="text-slate-400" aria-hidden="true">·</span>
+              <span className="text-slate-600">
+                Lâm sàng: <strong className="text-slate-900">{hisTimelineSyncBanner.summaryByCategory['Lâm sàng'] || 0}</strong>
+                {' · '}
+                Hành chính: <strong className="text-slate-900">{hisTimelineSyncBanner.summaryByCategory['Hành chính'] || 0}</strong>
+                {(hisTimelineSyncBanner.summaryByCategory['Cận lâm sàng'] || 0) > 0 && (
+                  <>
+                    {' · '}
+                    Cận lâm sàng: <strong className="text-slate-900">{hisTimelineSyncBanner.summaryByCategory['Cận lâm sàng']}</strong>
+                  </>
+                )}
+                {(hisTimelineSyncBanner.summaryByCategory['Khác'] || 0) > 0 && (
+                  <>
+                    {' · '}
+                    Khác: <strong className="text-slate-900">{hisTimelineSyncBanner.summaryByCategory['Khác']}</strong>
+                  </>
+                )}
+              </span>
+              {typeof hisTimelineSyncBanner.percent === 'number' && hisTimelineSyncBanner.status === 'progress' && (
+                <>
+                  <span className="text-slate-400" aria-hidden="true">·</span>
+                  <span className="font-bold text-sky-700">{hisTimelineSyncBanner.percent}%</span>
+                </>
+              )}
+              {hisTimelineSyncBanner.timedOut && (
+                <>
+                  <span className="text-slate-400" aria-hidden="true">·</span>
+                  <span className="text-amber-700 font-medium">Chưa thấy Extension phản hồi ACK</span>
+                </>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowHisExtensionGuide(true)}
+                className="flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-200 hover:border-sky-300 hover:text-sky-700 rounded-lg text-[11px] font-bold text-slate-700 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Code2 size={13} />
+                <span>Cấu trúc & Mã Extension</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setHisTimelineSyncBanner(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-white/80 transition-colors cursor-pointer"
+                title="Đóng thông báo"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="flex-1 overflow-auto scrollbar-thin scrollbar-thumb-slate-300 relative">
           {(() => {
@@ -2008,6 +2432,242 @@ export const Timeline: React.FC<TimelineProps> = ({
             staff={staff}
             procedures={procedures}
           />
+        )}
+
+        {showHisExtensionGuide && (
+          <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-slate-900/45 p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[85vh]">
+              <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Link2 size={18} className="text-sky-600" />
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">Cấu trúc dữ liệu bắn sang Chrome Extension</h3>
+                    <p className="text-xs text-slate-500">Sự kiện <span className="font-mono text-slate-700">MEDFLOW_SYNC_TIMELINE_PROCEDURES</span></p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowHisExtensionGuide(false)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="p-5 overflow-y-auto space-y-4 text-xs text-slate-700">
+                <div className="space-y-1.5 leading-relaxed">
+                  <p>
+                    Khi bấm <strong>Đồng bộ HIS</strong>, MedFlow tự động đóng gói toàn bộ thủ thuật của <strong>{currentDept?.name}</strong> theo ngày đang xem (<strong>{formatDateVi(date)}</strong>) và phát qua <span className="font-mono bg-slate-100 px-1 py-0.5 rounded">window.postMessage</span> lẫn <span className="font-mono bg-slate-100 px-1 py-0.5 rounded">CustomEvent("medflow-sync-timeline-procedures")</span>.
+                  </p>
+                  <p>
+                    Mỗi phần tử trong <span className="font-mono bg-slate-100 px-1 py-0.5 rounded">payload.procedures[]</span> đều kèm sẵn <strong>ngày thực hiện</strong> (<span className="font-mono">executionDate</span> / <span className="font-mono">executionDateDisplay</span>) và <strong>loại thủ thuật</strong> (<span className="font-mono">procedureCategory</span>: <span className="font-mono">"Hành chính"</span>, <span className="font-mono">"Lâm sàng"</span>, <span className="font-mono">"Cận lâm sàng"</span>, <span className="font-mono">"Khác"</span>; cùng cờ <span className="font-mono">isAdministrative</span> / <span className="font-mono">isClinical</span>).
+                  </p>
+                </div>
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                    <span className="font-bold text-slate-800">Đoạn mã mẫu gắn vào Content Script Extension</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard?.writeText(TIMELINE_EXTENSION_SNIPPET);
+                          setCopiedExtensionSnippet(true);
+                          setTimeout(() => setCopiedExtensionSnippet(false), 2000);
+                        } catch (e) {}
+                      }}
+                      className="flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-200 hover:border-sky-300 rounded-lg text-[11px] font-bold text-slate-700 cursor-pointer"
+                    >
+                      {copiedExtensionSnippet ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                      <span>{copiedExtensionSnippet ? 'Đã copy' : 'Copy mã'}</span>
+                    </button>
+                  </div>
+                  <pre className="p-3.5 bg-slate-900 text-slate-100 font-mono text-[11px] leading-relaxed overflow-x-auto">{TIMELINE_EXTENSION_SNIPPET}</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {deviationsSyncModalPayload && (
+          <div className="fixed inset-0 z-[1000] flex items-center justify-center bg-slate-900/45 p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl overflow-hidden flex flex-col max-h-[88vh]">
+              <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Link2 size={18} className="text-indigo-600 shrink-0" />
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Thay đổi thủ thuật ngày {deviationsSyncModalPayload.executionDateDisplay} — {deviationsSyncModalPayload.deptName}
+                    </h3>
+                    <div className="flex items-center gap-2 text-xs text-slate-500 mt-0.5 tabular-nums">
+                      <span>Tổng: <strong className="text-slate-800">{deviationsSyncModalPayload.totalChanges}</strong> thay đổi</span>
+                      <span aria-hidden="true">·</span>
+                      <span>Thêm mới: <strong className="text-emerald-700">{deviationsSyncModalPayload.summaryByChangeType.NEW}</strong></span>
+                      <span aria-hidden="true">·</span>
+                      <span>Chỉnh sửa: <strong className="text-amber-700">{deviationsSyncModalPayload.summaryByChangeType.MODIFIED}</strong></span>
+                      <span aria-hidden="true">·</span>
+                      <span>Đã xóa: <strong className="text-rose-700">{deviationsSyncModalPayload.summaryByChangeType.DELETED}</strong></span>
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDeviationsSyncModalPayload(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <div className={`px-5 py-2.5 border-b text-xs flex items-center justify-between gap-3 flex-wrap ${
+                deviationsSyncStatus?.status === 'done'
+                  ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                  : deviationsSyncStatus?.status === 'error'
+                    ? 'bg-rose-50/80 border-rose-200 text-rose-800'
+                    : 'bg-indigo-50/60 border-indigo-200/80 text-slate-700'
+              }`}>
+                <div className="flex items-center gap-2 flex-wrap tabular-nums">
+                  {deviationsSyncStatus?.status === 'ack' || deviationsSyncStatus?.status === 'progress' ? (
+                    <Loader2 size={14} className="animate-spin text-indigo-600 shrink-0" />
+                  ) : deviationsSyncStatus?.status === 'done' ? (
+                    <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                  ) : deviationsSyncStatus?.status === 'error' ? (
+                    <AlertTriangle size={14} className="text-rose-600 shrink-0" />
+                  ) : (
+                    <Link2 size={14} className="text-indigo-600 shrink-0" />
+                  )}
+                  <span className="font-semibold">
+                    {deviationsSyncStatus?.message ||
+                      `Đã bắn ${deviationsSyncModalPayload.totalChanges} thay đổi thủ thuật (kèm ngày thực hiện & loại thủ thuật) sang Extension`}
+                  </span>
+                  {typeof deviationsSyncStatus?.percent === 'number' && deviationsSyncStatus.status === 'progress' && (
+                    <span className="font-bold text-indigo-700">{deviationsSyncStatus.percent}%</span>
+                  )}
+                  {deviationsSyncStatus?.timedOut && (
+                    <span className="text-amber-700 font-medium">· Chưa thấy Extension phản hồi ACK</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleSyncDeviationsToExtension}
+                    className="flex items-center gap-1 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <RefreshCw size={12} />
+                    <span>Gửi lại sang Extension</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowDeviationsSnippet(prev => !prev)}
+                    className="flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-200 hover:border-indigo-300 rounded-lg text-[11px] font-bold text-slate-700 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Code2 size={13} />
+                    <span>{showDeviationsSnippet ? 'Ẩn mã Extension' : 'Mã Extension'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-5 space-y-4">
+                {showDeviationsSnippet && (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden text-xs">
+                    <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                      <span className="font-bold text-slate-800">
+                        Lắng nghe sự kiện <span className="font-mono text-indigo-700">MEDFLOW_SYNC_TIMELINE_DEVIATIONS</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard?.writeText(DEVIATIONS_EXTENSION_SNIPPET);
+                            setCopiedDeviationsSnippet(true);
+                            setTimeout(() => setCopiedDeviationsSnippet(false), 2000);
+                          } catch (e) {}
+                        }}
+                        className="flex items-center gap-1 px-2.5 py-1 bg-white border border-slate-200 hover:border-indigo-300 rounded-lg text-[11px] font-bold text-slate-700 cursor-pointer"
+                      >
+                        {copiedDeviationsSnippet ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                        <span>{copiedDeviationsSnippet ? 'Đã copy' : 'Copy mã'}</span>
+                      </button>
+                    </div>
+                    <pre className="p-3.5 bg-slate-900 text-slate-100 font-mono text-[11px] leading-relaxed overflow-x-auto">{DEVIATIONS_EXTENSION_SNIPPET}</pre>
+                  </div>
+                )}
+
+                {deviationsSyncModalPayload.changes.length === 0 ? (
+                  <div className="py-12 text-center border border-slate-200 rounded-xl bg-slate-50/50">
+                    <CheckCircle2 size={28} className="text-emerald-600 mx-auto mb-2" />
+                    <p className="text-sm font-bold text-slate-800">Chưa có thay đổi thủ thuật nào so với mốc chuẩn</p>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Gói dữ liệu rỗng (0 thay đổi) vẫn đã được bắn sang Extension để đồng bộ trạng thái.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-bold">
+                          <th className="py-2.5 px-3 w-24">Phân loại</th>
+                          <th className="py-2.5 px-3">Bệnh nhân</th>
+                          <th className="py-2.5 px-3">Thủ thuật & Loại</th>
+                          <th className="py-2.5 px-3">Ngày & Giờ mới / cũ</th>
+                          <th className="py-2.5 px-3">Chi tiết thay đổi</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {deviationsSyncModalPayload.changes.map(item => {
+                          const ref = item.current || item.previous;
+                          const changeLabel =
+                            item.changeType === 'NEW'
+                              ? 'Thêm mới'
+                              : item.changeType === 'DELETED'
+                                ? 'Đã xóa'
+                                : 'Chỉnh sửa';
+                          const changeColor =
+                            item.changeType === 'NEW'
+                              ? 'text-emerald-700'
+                              : item.changeType === 'DELETED'
+                                ? 'text-rose-700'
+                                : 'text-amber-700';
+
+                          return (
+                            <tr key={`${item.changeType}_${item.appointmentId}`} className="hover:bg-slate-50/80">
+                              <td className={`py-2.5 px-3 font-bold align-top whitespace-nowrap ${changeColor}`}>
+                                {changeLabel}
+                              </td>
+                              <td className="py-2.5 px-3 align-top">
+                                <div className="font-bold text-slate-900">{item.patientName}</div>
+                                {item.patientCode && (
+                                  <div className="text-[11px] font-mono text-slate-500 tabular-nums mt-0.5">
+                                    {item.patientCode}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 align-top">
+                                <div className="font-semibold text-slate-900">{item.procedureName}</div>
+                                <div className="text-[11px] text-slate-500 mt-0.5">
+                                  Loại: <span className={item.isAdministrative ? 'text-amber-700 font-semibold' : 'text-sky-700 font-semibold'}>{item.procedureCategory}</span>
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 align-top font-mono text-[11px] text-slate-700 tabular-nums whitespace-nowrap">
+                                <div>{item.executionDateDisplay}</div>
+                                {ref && (
+                                  <div className="text-slate-600 mt-0.5">
+                                    {ref.startTime}–{ref.endTime}
+                                    {ref.machineCode ? ` · ${ref.machineCode}` : ''}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 align-top text-slate-700 leading-relaxed">
+                                {item.changeDetails}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
         )}
       </div>
     );
