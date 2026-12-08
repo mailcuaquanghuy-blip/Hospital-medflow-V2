@@ -3044,14 +3044,16 @@ const App: React.FC = () => {
           onLogout={handleLogout}
           currentUser={currentUser}
           onManageAccounts={() => setActiveTab('ACCOUNT_MANAGER')}
-          onOpenExtensionApi={() => setIsExtensionApiModalOpen(true)}
+          onOpenExtensionApi={currentUser.role === UserRole.ADMIN ? () => setIsExtensionApiModalOpen(true) : undefined}
         />
-        <ExtensionApiModal
-          isOpen={isExtensionApiModalOpen}
-          onClose={() => setIsExtensionApiModalOpen(false)}
-          currentUser={currentUser}
-          activeDate={activeDate}
-        />
+        {currentUser.role === UserRole.ADMIN && (
+          <ExtensionApiModal
+            isOpen={isExtensionApiModalOpen}
+            onClose={() => setIsExtensionApiModalOpen(false)}
+            currentUser={currentUser}
+            activeDate={activeDate}
+          />
+        )}
       </>
     );
   }
@@ -3275,18 +3277,20 @@ const App: React.FC = () => {
                   )}
               </div>
               <div className="flex items-center gap-4">
-                  <button
-                    type="button"
-                    disabled={isAnyModalOpen}
-                    onClick={() => {
-                      if (!isAnyModalOpen) setIsExtensionApiModalOpen(true);
-                    }}
-                    className="p-2.5 bg-white text-indigo-600 hover:bg-indigo-50 hover:text-indigo-700 rounded-xl transition-all border border-slate-200 shadow-2xs disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center cursor-pointer"
-                    title="API kết nối Chrome Extension (Xem thông tin thủ thuật)"
-                    aria-label="API Chrome Extension"
-                  >
-                    <Webhook size={20} />
-                  </button>
+                  {currentUser.role === UserRole.ADMIN && (
+                    <button
+                      type="button"
+                      disabled={isAnyModalOpen}
+                      onClick={() => {
+                        if (!isAnyModalOpen) setIsExtensionApiModalOpen(true);
+                      }}
+                      className="p-2.5 bg-white text-indigo-600 hover:bg-indigo-50 hover:text-indigo-700 rounded-xl transition-all border border-slate-200 shadow-2xs disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center cursor-pointer"
+                      title="API kết nối Chrome Extension (Xem thông tin thủ thuật)"
+                      aria-label="API Chrome Extension"
+                    >
+                      <Webhook size={20} />
+                    </button>
+                  )}
                   {currentDept && (
                     <button 
                       disabled={isAnyModalOpen}
@@ -3530,7 +3534,6 @@ const App: React.FC = () => {
              scheduleSnapshots={scheduleSnapshots}
              onSaveScheduleSnapshot={handleSaveScheduleSnapshot}
              onUndoAppointmentChange={handleUndoAppointmentChange}
-             onOpenExtensionApi={() => setIsExtensionApiModalOpen(true)}
            />
          )}
 
@@ -3958,13 +3961,15 @@ const App: React.FC = () => {
         />
       )}
 
-      <ExtensionApiModal
-        isOpen={isExtensionApiModalOpen}
-        onClose={() => setIsExtensionApiModalOpen(false)}
-        currentUser={currentUser}
-        activeDate={activeDate}
-        currentDeptId={currentDept?.id}
-      />
+      {currentUser.role === UserRole.ADMIN && (
+        <ExtensionApiModal
+          isOpen={isExtensionApiModalOpen}
+          onClose={() => setIsExtensionApiModalOpen(false)}
+          currentUser={currentUser}
+          activeDate={activeDate}
+          currentDeptId={currentDept?.id}
+        />
+      )}
     </div>
   );
 };

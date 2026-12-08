@@ -76,7 +76,7 @@ export const Dashboard: React.FC<DashboardProps> = ({ departments, onSelectDepar
 
            <div className="flex items-center gap-3">
               <div className="flex gap-2">
-                {onOpenExtensionApi && (
+                {currentUser.role === UserRole.ADMIN && onOpenExtensionApi && (
                   <button
                     type="button"
                     onClick={onOpenExtensionApi}
