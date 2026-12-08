@@ -78,6 +78,8 @@ interface StoredExtensionKeyConfig {
   keyPrefix: string;
   keyHash: string;
   salt: string;
+  sealedKey?: string;
+  locked?: boolean;
   createdAt: string;
   createdBy: string;
   updatedAt: string;
@@ -98,6 +100,38 @@ function timingSafeStringEqual(a: string, b: string): boolean {
 
 function hashApiKeyWithSalt(rawKey: string, salt: string): string {
   return sha256Hex(`${salt}:${rawKey}`);
+}
+
+function getKeySealCipherKey(): Buffer {
+  const secretSeed =
+    (procEnv.MEDFLOW_KEY_SEAL_SECRET || '').trim() ||
+    `medflow_ext_seal_v1:${SUPABASE_URL}:${SUPABASE_KEY}`;
+  return crypto.createHash('sha256').update(secretSeed, 'utf8').digest();
+}
+
+function sealApiKey(rawKey: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getKeySealCipherKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(rawKey, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}.${tag.toString('hex')}.${encrypted.toString('hex')}`;
+}
+
+function unsealApiKey(sealed: string | undefined): string | null {
+  if (!sealed || typeof sealed !== 'string') return null;
+  const parts = sealed.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'hex');
+    const tag = Buffer.from(parts[1], 'hex');
+    const encrypted = Buffer.from(parts[2], 'hex');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getKeySealCipherKey(), iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+    return decrypted || null;
+  } catch {
+    return null;
+  }
 }
 
 function cleanSpaceNFC(value: string | null | undefined): string {
@@ -495,17 +529,17 @@ async function getStoredExtensionKeyConfig(): Promise<StoredExtensionKeyConfig |
   return cfg;
 }
 
-async function verifyAdminCredentials(
+async function verifyAdminSessionDigest(
   username: string,
-  password: string
+  authDigest: string
 ): Promise<{ ok: boolean; status: number; error?: string; user?: any }> {
   const cleanUser = username.trim().toLowerCase();
-  const cleanPass = password.trim();
-  if (!cleanUser || !cleanPass) {
+  const cleanDigest = authDigest.trim().toLowerCase();
+  if (!cleanUser || !/^[0-9a-f]{64}$/.test(cleanDigest)) {
     return {
       ok: false,
-      status: 400,
-      error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu Quản trị viên.',
+      status: 401,
+      error: 'Phiên đăng nhập Quản trị viên không hợp lệ.',
     };
   }
 
@@ -519,15 +553,11 @@ async function verifyAdminCredentials(
   });
 
   const matched = allUsersMap.get(cleanUser);
-  if (
-    !matched ||
-    !matched.password ||
-    !timingSafeStringEqual(cleanPass, String(matched.password).trim())
-  ) {
+  if (!matched || !matched.password) {
     return {
       ok: false,
       status: 401,
-      error: 'Tên đăng nhập hoặc mật khẩu Quản trị viên không chính xác.',
+      error: 'Không xác thực được tài khoản Quản trị viên.',
     };
   }
 
@@ -535,7 +565,16 @@ async function verifyAdminCredentials(
     return {
       ok: false,
       status: 403,
-      error: 'Chỉ tài khoản Quản trị viên (ADMIN) mới có quyền quản lý API Key.',
+      error: 'Chỉ tài khoản Quản trị viên (ADMIN) mới có quyền xem API.',
+    };
+  }
+
+  const expectedDigest = sha256Hex(`${cleanUser}:${String(matched.password).trim()}`);
+  if (!timingSafeStringEqual(cleanDigest, expectedDigest)) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Xác thực tài khoản Quản trị viên thất bại. Vui lòng đăng xuất và đăng nhập lại.',
     };
   }
 
@@ -889,7 +928,7 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
     const { path: routePath, searchParams } = normalizeRequestRoute(req);
 
     // ---------------------------------------------------------
-    // 1. Admin Key Management Routes
+    // 1. Admin Single Fixed Key Routes
     // ---------------------------------------------------------
     if (method === 'GET' && routePath === '/admin/status') {
       if (!isSameOriginAdminRequest(req)) {
@@ -901,7 +940,8 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
         return sendJson(res, 200, {
           ok: true,
           isConfigured: Boolean(envKey || storedCfg),
-          mode: envKey ? 'env' : storedCfg ? 'managed' : 'unconfigured',
+          locked: true,
+          mode: envKey ? 'env' : storedCfg ? 'fixed' : 'unconfigured',
           envOverrideActive: Boolean(envKey),
           keyPrefix: envKey ? `${envKey.slice(0, 8)}...` : storedCfg?.keyPrefix || null,
           createdAt: storedCfg?.createdAt || null,
@@ -912,18 +952,9 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
       }
     }
 
-    if (method === 'POST' && routePath === '/admin/key/rotate') {
+    if (method === 'POST' && routePath === '/admin/view') {
       if (!isSameOriginAdminRequest(req)) {
-        return sendJson(res, 403, { ok: false, error: 'Yêu cầu không hợp lệ.' });
-      }
-
-      const envKey = (procEnv.MEDFLOW_EXTENSION_API_KEY || '').trim();
-      if (envKey) {
-        return sendJson(res, 409, {
-          ok: false,
-          error:
-            'Hệ thống đang dùng MEDFLOW_EXTENSION_API_KEY trong biến môi trường Secrets. Hãy chỉnh sửa trực tiếp trong Secrets nếu muốn đổi key.',
-        });
+        return sendJson(res, 403, { ok: false, error: 'Chỉ cho phép truy cập từ trang quản trị MedFlow.' });
       }
 
       let body: Record<string, any>;
@@ -937,14 +968,42 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
       }
 
       const username = typeof body?.username === 'string' ? body.username : '';
-      const password = typeof body?.password === 'string' ? body.password : '';
+      const authDigest = typeof body?.authDigest === 'string' ? body.authDigest : '';
 
       try {
-        const authResult = await verifyAdminCredentials(username, password);
+        const authResult = await verifyAdminSessionDigest(username, authDigest);
         if (!authResult.ok || !authResult.user) {
           return sendJson(res, authResult.status, { ok: false, error: authResult.error });
         }
 
+        const envKey = (procEnv.MEDFLOW_EXTENSION_API_KEY || '').trim();
+        if (envKey) {
+          return sendJson(res, 200, {
+            ok: true,
+            locked: true,
+            mode: 'env',
+            apiKey: envKey,
+            keyPrefix: `${envKey.slice(0, 8)}...`,
+            createdAt: null,
+            createdBy: 'Secrets Env',
+          });
+        }
+
+        const storedCfg = await getStoredExtensionKeyConfig();
+        const unsealed = storedCfg ? unsealApiKey(storedCfg.sealedKey) : null;
+        if (storedCfg && unsealed) {
+          return sendJson(res, 200, {
+            ok: true,
+            locked: true,
+            mode: 'fixed',
+            apiKey: unsealed,
+            keyPrefix: storedCfg.keyPrefix,
+            createdAt: storedCfg.createdAt,
+            createdBy: storedCfg.createdBy,
+          });
+        }
+
+        // First-time permanent initialization (never changes after creation)
         const rawKey = `mf_ext_${crypto.randomBytes(24).toString('hex')}`;
         const salt = crypto.randomBytes(16).toString('hex');
         const keyHash = hashApiKeyWithSalt(rawKey, salt);
@@ -955,6 +1014,8 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
           keyPrefix: `${rawKey.slice(0, 13)}...`,
           keyHash,
           salt,
+          sealedKey: sealApiKey(rawKey),
+          locked: true,
           createdAt: nowIso,
           createdBy: authResult.user.username,
           updatedAt: nowIso,
@@ -966,51 +1027,28 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
         });
 
         if (error) {
-          return sendJson(res, 500, { ok: false, error: 'Không thể lưu cấu hình API Key mới lên cơ sở dữ liệu.' });
+          return sendJson(res, 500, { ok: false, error: 'Không thể khởi tạo API Key cố định trên cơ sở dữ liệu.' });
         }
 
         return sendJson(res, 200, {
           ok: true,
+          locked: true,
+          mode: 'fixed',
           apiKey: rawKey,
           keyPrefix: configPayload.keyPrefix,
           createdAt: configPayload.createdAt,
           createdBy: configPayload.createdBy,
         });
       } catch {
-        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi tạo API Key.' });
+        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi tải API Key cố định.' });
       }
     }
 
-    if (method === 'POST' && routePath === '/admin/key/revoke') {
-      if (!isSameOriginAdminRequest(req)) {
-        return sendJson(res, 403, { ok: false, error: 'Yêu cầu không hợp lệ.' });
-      }
-
-      let body: Record<string, any>;
-      try {
-        body = await readJsonBody(req);
-      } catch {
-        return sendJson(res, 400, { ok: false, error: 'Dữ liệu JSON gửi lên không hợp lệ.' });
-      }
-
-      const username = typeof body?.username === 'string' ? body.username : '';
-      const password = typeof body?.password === 'string' ? body.password : '';
-
-      try {
-        const authResult = await verifyAdminCredentials(username, password);
-        if (!authResult.ok) {
-          return sendJson(res, authResult.status, { ok: false, error: authResult.error });
-        }
-
-        const { error } = await supabase.from('templates').delete().eq('id', EXT_KEY_DOC_ID);
-        if (error) {
-          return sendJson(res, 500, { ok: false, error: 'Không thể thu hồi API Key.' });
-        }
-
-        return sendJson(res, 200, { ok: true });
-      } catch {
-        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi thu hồi API Key.' });
-      }
+    if (method === 'POST' && (routePath === '/admin/key/rotate' || routePath === '/admin/key/revoke')) {
+      return sendJson(res, 403, {
+        ok: false,
+        error: 'API Key đã được cố định vĩnh viễn thành 1 khóa duy nhất và không thể thay đổi hay thu hồi.',
+      });
     }
 
     // ---------------------------------------------------------
