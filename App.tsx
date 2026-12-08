@@ -24,12 +24,13 @@ import { AccountManager } from './components/AccountManager';
 import { BackupManager } from './components/BackupManager';
 import { DepartmentBackupModal } from './components/DepartmentBackupModal';
 import { HisSyncModal } from './components/HisSyncModal';
+import { ExtensionApiModal } from './components/ExtensionApiModal';
 import { HisIncomingPatient, buildTimelineHisSyncPayload, buildTimelineDeviationsHisSyncPayload } from './utils/hisSyncUtils';
 import { BatchLoadOptions } from './components/BatchLoadModal';
 import { Button } from './components/Button';
 import { DateTimePicker } from './components/DateTimePicker';
 import { DateInput } from './components/DateInput';
-import { Home, Building2, Table2, FileText, CalendarPlus, AlertCircle, LogOut, ShieldCheck, User, UserCog, X, Briefcase, Check, Save, PieChart, Database, Clock, CalendarCheck, ChevronDown } from 'lucide-react';
+import { Home, Building2, Table2, FileText, CalendarPlus, AlertCircle, LogOut, ShieldCheck, User, UserCog, X, Briefcase, Check, Save, PieChart, Database, Clock, CalendarCheck, ChevronDown, Webhook, RefreshCw } from 'lucide-react';
 
 // Database operations via Firestore
 import { 
@@ -50,7 +51,10 @@ import {
   ensureAuthReady,
   seedDocCache,
   hasPendingSync,
-  normalizeCollectionName
+  normalizeCollectionName,
+  subscribeSyncStatus,
+  flushPendingSyncOps,
+  SyncStatusSnapshot
 } from './utils/dbService';
 
 
@@ -88,6 +92,7 @@ const sanitizeTemplatesList = (tpls: AppointmentTemplate[]): AppointmentTemplate
         t.id &&
         !t.id.startsWith('snap_') &&
         !t.id.startsWith('bkp_') &&
+        !t.id.startsWith('sys_') &&
         !(t as any).backupDate &&
         !(t as any).snapshot &&
         !(Array.isArray((t as any).appointments) && !Array.isArray(t.procedures))
@@ -237,6 +242,7 @@ const App: React.FC = () => {
   const [editingStaff, setEditingStaff] = useState<Partial<Staff> | null>(null);
   const [isDeptBackupModalOpen, setIsDeptBackupModalOpen] = useState(false);
   const [isHisSyncModalOpen, setIsHisSyncModalOpen] = useState(false);
+  const [isExtensionApiModalOpen, setIsExtensionApiModalOpen] = useState(false);
   const [hisSyncIncomingBatch, setHisSyncIncomingBatch] = useState<{
     patients: HisIncomingPatient[];
     deptId?: string;
@@ -249,6 +255,13 @@ const App: React.FC = () => {
     extensionDetected?: boolean;
     updatedAt?: number;
   }>({ status: 'idle', extensionDetected: false });
+  const [syncStatus, setSyncStatus] = useState<SyncStatusSnapshot>({
+    pendingCount: 0,
+    failedItems: [],
+    lastError: null,
+    isFlushing: false,
+  });
+  useEffect(() => subscribeSyncStatus(setSyncStatus), []);
 
   // Department quick switcher dropdown in header
   const [isDeptDropdownOpen, setIsDeptDropdownOpen] = useState(false);
@@ -478,7 +491,7 @@ const App: React.FC = () => {
       const source: 'local' | 'broadcast' | 'realtime' = detail.source || 'local';
 
       if (!collectionName || !docId) return;
-      if (collectionName === 'templates' && (docId.startsWith('snap_') || docId.startsWith('bkp_'))) {
+      if (collectionName === 'templates' && (docId.startsWith('snap_') || docId.startsWith('bkp_') || docId.startsWith('sys_'))) {
         return;
       }
       if (collectionName === 'templates' && action === 'set' && data && ((Array.isArray(data.appointments) && !Array.isArray(data.procedures)) || data.backupDate || data.snapshot)) {
@@ -1318,7 +1331,9 @@ const App: React.FC = () => {
       }
 
       // Save to Supabase and database
-      const cleanPatient = JSON.parse(JSON.stringify(patient, (key, value) => value === undefined ? null : value));
+      const cleanPatient = JSON.parse(
+        JSON.stringify({ ...patient, updatedAt: new Date().toISOString() }, (key, value) => value === undefined ? null : value)
+      );
       await setDoc(doc(db, "patients", patient.id), cleanPatient);
       if (apptsToDelete.length > 0 && db) {
         const batch = writeBatch(db);
@@ -1327,6 +1342,7 @@ const App: React.FC = () => {
       }
     } catch (error) { 
       console.error("Error saving patient:", error);
+      alert("Lỗi khi lưu hồ sơ bệnh nhân lên dữ liệu tổng. Hệ thống đã đưa vào hàng đợi tự động đồng bộ lại.");
     }
   };
 
@@ -1341,9 +1357,12 @@ const App: React.FC = () => {
     }
     try {
       const now = Date.now();
+      const nowIso = new Date().toISOString();
       lastUserActionTimeRef.current = now;
       const cleanList = patientsToSave.map(p => {
-        const clean = JSON.parse(JSON.stringify(p, (key, value) => value === undefined ? null : value)) as Patient;
+        const clean = JSON.parse(
+          JSON.stringify({ ...p, updatedAt: nowIso }, (key, value) => value === undefined ? null : value)
+        ) as Patient;
         recentlyUpdatedPatientsRef.current.set(clean.id, { patient: clean, timestamp: now });
         return clean;
       });
@@ -1366,7 +1385,7 @@ const App: React.FC = () => {
       return true;
     } catch (error) {
       console.error("Error batch saving patients:", error);
-      alert("Có lỗi xảy ra khi đồng bộ bệnh nhân. Vui lòng thử lại!");
+      alert("Có lỗi xảy ra khi đồng bộ bệnh nhân lên dữ liệu tổng. Vui lòng thử lại!");
       return false;
     }
   };
@@ -1407,6 +1426,7 @@ const App: React.FC = () => {
       console.log(`Đã xóa hồ sơ bệnh nhân ${patientId}${isAdmin && patientAppointments.length > 0 ? ` cùng ${patientAppointments.length} thủ thuật` : ''}`);
     } catch (error) { 
       console.error("Error deleting patient:", error);
+      alert("Lỗi khi xóa hồ sơ bệnh nhân trên dữ liệu tổng. Thao tác đã được đưa vào hàng đợi thử lại.");
     }
   };
 
@@ -1442,7 +1462,8 @@ const App: React.FC = () => {
       status: conflictRes.hasConflict ? AppointmentStatus.CONFLICT : AppointmentStatus.PENDING,
       assignedMachineId: data.assignedMachineId || conflictRes.assignedMachineId || null,
       machineShiftId: data.machineShiftId || null,
-      conflictDetails: conflictRes.conflictDetails
+      conflictDetails: conflictRes.conflictDetails,
+      updatedAt: new Date().toISOString()
     };
 
     // Remove undefined fields
@@ -1473,6 +1494,7 @@ const App: React.FC = () => {
       }
     } catch (error) { 
       console.error("Error saving appointment:", error); 
+      alert("Lỗi khi lưu lịch trình lên dữ liệu tổng. Hệ thống đã đưa vào hàng đợi tự động đồng bộ lại.");
     }
   };
   
@@ -1493,23 +1515,27 @@ const App: React.FC = () => {
       
       if (updateLinkedAppointments) {
         const linkedAppts = appointments.filter(a => a.machineShiftId === id);
-        for (const appt of linkedAppts) {
-          const updatedAppt: any = {
-            ...appt,
-            startTime: shift.startTime || appt.startTime,
-            endTime: shift.endTime || appt.endTime,
-            staffId: shift.staffId || appt.staffId,
-            assistant1Id: shift.assistant1Id !== undefined ? shift.assistant1Id : appt.assistant1Id,
-            assistant2Id: shift.assistant2Id !== undefined ? shift.assistant2Id : appt.assistant2Id,
-          };
-          
-          Object.keys(updatedAppt).forEach(key => {
-            if (updatedAppt[key] === undefined) {
-              delete updatedAppt[key];
-            }
+        if (linkedAppts.length > 0) {
+          const nowIso = new Date().toISOString();
+          const batch = writeBatch(db);
+          linkedAppts.forEach(appt => {
+            const updatedAppt: any = {
+              ...appt,
+              startTime: shift.startTime || appt.startTime,
+              endTime: shift.endTime || appt.endTime,
+              staffId: shift.staffId || appt.staffId,
+              assistant1Id: shift.assistant1Id !== undefined ? shift.assistant1Id : appt.assistant1Id,
+              assistant2Id: shift.assistant2Id !== undefined ? shift.assistant2Id : appt.assistant2Id,
+              updatedAt: nowIso,
+            };
+            Object.keys(updatedAppt).forEach(key => {
+              if (updatedAppt[key] === undefined) {
+                delete updatedAppt[key];
+              }
+            });
+            batch.set(doc(db, 'appointments', appt.id), updatedAppt);
           });
-
-          await updateDoc(doc(db, 'appointments', appt.id), updatedAppt);
+          await batch.commit();
         }
       }
     } catch (error) { 
@@ -1598,7 +1624,7 @@ const App: React.FC = () => {
       const now = Date.now();
       lastUserActionTimeRef.current = now;
 
-      const deptAppts = appointments.filter(a => a.deptId === deptId && a.date === dateStr);
+      const deptAppts = appointments.filter(a => a.deptId === deptId && a.date === dateStr && !a.isDeleted);
       const snapshotId = `${deptId}_${dateStr}`;
       const snapObj: ScheduleSnapshot = {
         id: snapshotId,
@@ -1646,7 +1672,7 @@ const App: React.FC = () => {
       loadedCollections.appointments &&
       loadedCollections.scheduleSnapshots
     ) {
-      const prevDateAppts = appointments.filter(a => a.deptId === currentDept.id && a.date === activeDate);
+      const prevDateAppts = appointments.filter(a => a.deptId === currentDept.id && a.date === activeDate && !a.isDeleted);
       const existingSnap = scheduleSnapshots.find(s => s.deptId === currentDept.id && s.date === activeDate);
       const deletedSession = getDeletedSessionAppointments(currentDept.id, activeDate);
       const hasChangesVsExisting = existingSnap
@@ -1665,7 +1691,7 @@ const App: React.FC = () => {
       const now = Date.now();
       lastUserActionTimeRef.current = now;
 
-      const deptAppts = appointments.filter(a => a.deptId === deptId && a.date === dateStr);
+      const deptAppts = appointments.filter(a => a.deptId === deptId && a.date === dateStr && !a.isDeleted);
       const snapshotId = `${deptId}_${dateStr}`;
       const snapObj: ScheduleSnapshot = {
         id: snapshotId,
@@ -1701,7 +1727,7 @@ const App: React.FC = () => {
       alert(`Đã lưu chốt mốc phiên bản ngày ${formatDateVi(dateStr)} thành công!`);
     } catch (err) {
       console.error('Error saving schedule snapshot:', err);
-      alert('Không thể lưu phiên bản chốt. Vui lòng thử lại.');
+      alert('Không thể lưu phiên bản chốt lên dữ liệu tổng. Vui lòng thử lại.');
     }
   };
 
@@ -1719,20 +1745,22 @@ const App: React.FC = () => {
         setAppointments(prev => prev.filter(a => a.id !== apptId));
         await deleteDoc(doc(db, 'appointments', apptId));
       } else if (type === 'MODIFIED' && originalAppt) {
-        recentlyUpdatedApptsRef.current.set(apptId, { appt: originalAppt, timestamp: now });
-        setAppointments(prev => prev.map(a => a.id === apptId ? originalAppt : a));
-        await setDoc(doc(db, 'appointments', apptId), originalAppt);
+        const restoredAppt = { ...originalAppt, updatedAt: new Date().toISOString() };
+        recentlyUpdatedApptsRef.current.set(apptId, { appt: restoredAppt, timestamp: now });
+        setAppointments(prev => prev.map(a => a.id === apptId ? restoredAppt : a));
+        await setDoc(doc(db, 'appointments', apptId), restoredAppt);
       } else if (type === 'DELETED' && originalAppt) {
+        const restoredAppt = { ...originalAppt, updatedAt: new Date().toISOString() };
         recentlyDeletedApptIdsRef.current.delete(apptId);
-        recentlyUpdatedApptsRef.current.set(apptId, { appt: originalAppt, timestamp: now });
-        setAppointments(prev => [...prev.filter(a => a.id !== apptId), originalAppt]);
-        await setDoc(doc(db, 'appointments', apptId), originalAppt);
+        recentlyUpdatedApptsRef.current.set(apptId, { appt: restoredAppt, timestamp: now });
+        setAppointments(prev => [...prev.filter(a => a.id !== apptId), restoredAppt]);
+        await setDoc(doc(db, 'appointments', apptId), restoredAppt);
         removeDeletedSessionAppointment(originalAppt.deptId, originalAppt.date, apptId);
       }
       alert('Đã hoàn tác thao tác chỉnh sửa thành công!');
     } catch (err) {
       console.error('Error undoing appointment change:', err);
-      alert('Không thể hoàn tác thao tác. Vui lòng thử lại.');
+      alert('Không thể hoàn tác thao tác trên dữ liệu tổng. Vui lòng thử lại.');
     }
   };
 
@@ -1758,7 +1786,8 @@ const App: React.FC = () => {
       ...updatedAppt, 
       status: res.hasConflict ? AppointmentStatus.CONFLICT : AppointmentStatus.PENDING,
       assignedMachineId: updatedAppt.assignedMachineId || res.assignedMachineId || null,
-      conflictDetails: res.conflictDetails
+      conflictDetails: res.conflictDetails,
+      updatedAt: new Date().toISOString()
     };
 
     // Remove undefined fields
@@ -1781,6 +1810,7 @@ const App: React.FC = () => {
       }
     } catch (error) { 
       console.error("Error updating appointment:", error);
+      alert("Lỗi khi cập nhật lịch trình lên dữ liệu tổng. Thay đổi đã được đưa vào hàng đợi tự động đồng bộ lại.");
     }
   };
 
@@ -1819,6 +1849,7 @@ const App: React.FC = () => {
       }
     } catch (error) { 
       console.error("Error deleting appointment:", error);
+      alert("Lỗi khi xóa lịch trình trên dữ liệu tổng. Thao tác đã được đưa vào hàng đợi tự động đồng bộ lại.");
     }
   };
 
@@ -1900,9 +1931,13 @@ const App: React.FC = () => {
 
     if (toDeleteApptIds.length > 0) {
       try {
-        await Promise.all(toDeleteApptIds.map(id => deleteDoc(doc(db, "appointments", id))));
+        const delBatch = writeBatch(db);
+        toDeleteApptIds.forEach(id => delBatch.delete(doc(db, "appointments", id)));
+        await delBatch.commit();
       } catch (e) {
         console.error("Lỗi khi xóa lịch trình trùng:", e);
+        alert("Lỗi khi xóa lịch trình trùng trên dữ liệu tổng. Vui lòng thử lại.");
+        return;
       }
     }
 
@@ -1935,8 +1970,9 @@ const App: React.FC = () => {
     if (shiftsToCreate.length > 0) {
       try {
         const cleanedShifts = shiftsToCreate.map(shift => JSON.parse(JSON.stringify(shift, (key, value) => value === undefined ? null : value)));
-        const shiftPromises = cleanedShifts.map(shift => setDoc(doc(db, "machineShifts", shift.id), shift));
-        await Promise.all(shiftPromises);
+        const shiftBatch = writeBatch(db);
+        cleanedShifts.forEach(shift => shiftBatch.set(doc(db, "machineShifts", shift.id), shift));
+        await shiftBatch.commit();
         machineShifts.push(...cleanedShifts);
         setMachineShifts(prev => [...prev, ...cleanedShifts]);
       } catch (e) {
@@ -1945,6 +1981,7 @@ const App: React.FC = () => {
     }
 
     const newAppts: Appointment[] = [];
+    const copyNowIso = new Date().toISOString();
     let currentApptsState = appointments.filter(a => !toDeleteApptIds.includes(a.id));
 
     actualTargetDates.forEach(targetDate => {
@@ -1993,7 +2030,8 @@ const App: React.FC = () => {
           assignedMachineId: source.assignedMachineId || conflictRes.assignedMachineId || null, 
           machineShiftId: targetMachineShiftId,
           status: conflictRes.hasConflict ? AppointmentStatus.CONFLICT : AppointmentStatus.PENDING,
-          conflictDetails: conflictRes.conflictDetails || null
+          conflictDetails: conflictRes.conflictDetails || null,
+          updatedAt: copyNowIso
         };
         const cleanCopy: Appointment = JSON.parse(JSON.stringify(rawCopy, (key, value) => value === undefined ? null : value));
         newAppts.push(cleanCopy);
@@ -2021,12 +2059,14 @@ const App: React.FC = () => {
       }
 
       try {
-        const apptPromises = newAppts.map(appt => setDoc(doc(db, "appointments", appt.id), appt));
-        await Promise.all(apptPromises);
+        const copyBatch = writeBatch(db);
+        newAppts.forEach(appt => copyBatch.set(doc(db, "appointments", appt.id), appt));
+        await copyBatch.commit();
         
         alert(`Đã sao chép thành công ${newAppts.length} lượt lịch trình.`);
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, "appointments");
+        alert("Lỗi khi lưu lịch trình sao chép lên dữ liệu tổng. Các mục lỗi đã được đưa vào hàng đợi đồng bộ lại.");
       }
     }
   };
@@ -2044,11 +2084,12 @@ const App: React.FC = () => {
       const currentDeptAppts = appointments.filter(a => a.date === activeDate && a.deptId === currentDept.id);
       setUndoData([...currentDeptAppts]);
 
-      // 2. Xử lý ghi đè
+      // 2. Xử lý ghi đè bằng batch
       if (options.overwrite && currentDeptAppts.length > 0) {
         console.log(`Overwriting ${currentDeptAppts.length} appointments...`);
-        const deletePromises = currentDeptAppts.map(appt => deleteDoc(doc(db, "appointments", appt.id)));
-        await Promise.all(deletePromises);
+        const delBatch = writeBatch(db);
+        currentDeptAppts.forEach(appt => delBatch.delete(doc(db, "appointments", appt.id)));
+        await delBatch.commit();
       }
 
       // 3. Lấy dữ liệu ngày nguồn
@@ -2157,7 +2198,8 @@ const App: React.FC = () => {
           endTime: (options.simpleCopy || !conflictRes.hasConflict) ? endTime : sourceAppt.endTime,
           status: (options.simpleCopy) ? (sourceAppt.status as AppointmentStatus) : (conflictRes.hasConflict ? AppointmentStatus.CONFLICT : AppointmentStatus.PENDING),
           conflictDetails: options.simpleCopy ? [] : conflictRes.conflictDetails,
-          assignedMachineId: options.simpleCopy ? (sourceAppt.assignedMachineId || null) : (conflictRes.assignedMachineId || null)
+          assignedMachineId: options.simpleCopy ? (sourceAppt.assignedMachineId || null) : (conflictRes.assignedMachineId || null),
+          updatedAt: new Date().toISOString()
         };
         newAppointments.push(newAppt);
       }
@@ -2181,7 +2223,7 @@ const App: React.FC = () => {
       });
 
       // Tự động chốt mốc lịch trình activeDate để không ghi nhận tải ngày mẫu thành biến động
-      const finalApptsOnActiveDate = (options.overwrite ? newAppointments : [...appointments.filter(a => !(a.date === activeDate && a.deptId === currentDept.id)), ...newAppointments]).filter(a => a.date === activeDate && a.deptId === currentDept.id);
+      const finalApptsOnActiveDate = (options.overwrite ? newAppointments : [...appointments.filter(a => !(a.date === activeDate && a.deptId === currentDept.id)), ...newAppointments]).filter(a => a.date === activeDate && a.deptId === currentDept.id && !a.isDeleted);
       const snapshotId = `${currentDept.id}_${activeDate}`;
       const snapObj: ScheduleSnapshot = {
         id: snapshotId,
@@ -2206,12 +2248,13 @@ const App: React.FC = () => {
         }
         return updated;
       });
-      setDoc(doc(db, 'scheduleSnapshots', snapshotId), snapObj).catch(e => console.warn(e));
+      await setDoc(doc(db, 'scheduleSnapshots', snapshotId), snapObj);
 
       alert(`Đã load thành công ${newAppointments.length} chỉ định từ ngày ${options.sourceDate}.`);
     } catch (e) {
       console.error("Batch load error:", e);
       handleFirestoreError(e, OperationType.WRITE, 'batch-load');
+      alert("Có lỗi xảy ra khi lưu dữ liệu ngày mẫu lên dữ liệu tổng. Vui lòng thử lại.");
     }
   };
 
@@ -2242,6 +2285,7 @@ const App: React.FC = () => {
     const currentAppts = appointments.filter(a => a.date === activeDate);
     let updatedCount = 0;
     const updatedApptList: Appointment[] = [];
+    const nowIso = new Date().toISOString();
 
     for (const appt of currentAppts) {
       const conflictRes = checkConflict(
@@ -2269,25 +2313,31 @@ const App: React.FC = () => {
           ...appt,
           status: newStatus,
           conflictDetails: conflictRes.conflictDetails,
-          assignedMachineId: appt.assignedMachineId || conflictRes.assignedMachineId || null
+          assignedMachineId: appt.assignedMachineId || conflictRes.assignedMachineId || null,
+          updatedAt: nowIso
         };
         updatedApptList.push(updatedAppt as Appointment);
         updatedCount++;
       }
     }
 
-    if (updatedApptList.length > 0) {
-      const batch = writeBatch(db);
-      updatedApptList.forEach(a => batch.set(doc(db, "appointments", a.id), a));
-      await batch.commit();
+    try {
+      if (updatedApptList.length > 0) {
+        const batch = writeBatch(db);
+        updatedApptList.forEach(a => batch.set(doc(db, "appointments", a.id), a));
+        await batch.commit();
 
-      setAppointments(prev => {
-        const map = new Map(updatedApptList.map(a => [a.id, a]));
-        return prev.map(a => map.get(a.id) || a);
-      });
+        setAppointments(prev => {
+          const map = new Map(updatedApptList.map(a => [a.id, a]));
+          return prev.map(a => map.get(a.id) || a);
+        });
+      }
+
+      alert(`Đã kiểm tra lại lỗi. Cập nhật ${updatedCount} chỉ định.`);
+    } catch (error) {
+      console.error("Error rechecking conflicts:", error);
+      alert("Lỗi khi cập nhật trạng thái xung đột lên dữ liệu tổng. Vui lòng thử lại.");
     }
-
-    alert(`Đã kiểm tra lại lỗi. Cập nhật ${updatedCount} chỉ định.`);
   };
 
   const handlePatientReferral = async (patientId: string, specialty: string, procedureIds: string[], referralTime?: string) => {
@@ -2312,9 +2362,12 @@ const App: React.FC = () => {
     if (exists > -1) newReferrals[exists] = newRef;
 
     try {
-      await setDoc(doc(db, "patients", patientId), { ...p, referrals: newReferrals });
+      await setDoc(doc(db, "patients", patientId), { ...p, referrals: newReferrals, updatedAt: new Date().toISOString() });
       setReferralModal(null);
-    } catch (error) { console.error(error); }
+    } catch (error) {
+      console.error(error);
+      alert("Lỗi khi lưu chuyển khoa lên dữ liệu tổng. Vui lòng thử lại.");
+    }
   };
 
   const handleFinishReferral = async (patientId: string, specialty: string) => {
@@ -2345,8 +2398,11 @@ const App: React.FC = () => {
     });
 
     try {
-      await setDoc(doc(db, "patients", patientId), { ...p, referrals: newReferrals });
-    } catch (error) { console.error(error); }
+      await setDoc(doc(db, "patients", patientId), { ...p, referrals: newReferrals, updatedAt: new Date().toISOString() });
+    } catch (error) {
+      console.error(error);
+      alert("Lỗi khi cập nhật kết thúc chuyên khoa lên dữ liệu tổng.");
+    }
   };
 
   const handleUpdateAttendance = async (record: AttendanceRecord) => {
@@ -2391,6 +2447,7 @@ const App: React.FC = () => {
       }
     } catch (error) {
       console.error("Lỗi khi cập nhật chấm công:", error);
+      alert("Lỗi khi lưu chấm công lên dữ liệu tổng. Thay đổi đã được đưa vào hàng đợi tự động đồng bộ lại.");
     }
   };
 
@@ -2449,6 +2506,7 @@ const App: React.FC = () => {
       }
     } catch (error) {
       console.error("Lỗi khi cập nhật chấm công hàng loạt:", error);
+      alert("Lỗi khi lưu chấm công hàng loạt lên dữ liệu tổng. Vui lòng thử lại.");
     }
   };
 
@@ -2476,8 +2534,11 @@ const App: React.FC = () => {
     });
 
     try {
-      await setDoc(doc(db, "patients", patientId), { ...p, referrals: newReferrals });
-    } catch (error) { console.error(error); }
+      await setDoc(doc(db, "patients", patientId), { ...p, referrals: newReferrals, updatedAt: new Date().toISOString() });
+    } catch (error) {
+      console.error(error);
+      alert("Lỗi khi hủy trạng thái kết thúc chuyên khoa trên dữ liệu tổng.");
+    }
   };
 
   const handleCancelReferral = async (patientId: string, specialty: string, skipVerify = false) => {
@@ -2495,8 +2556,11 @@ const App: React.FC = () => {
     const newReferrals = p.referrals?.filter(r => r.specialty !== specialty);
 
     try {
-      await setDoc(doc(db, "patients", patientId), { ...p, referrals: newReferrals });
-    } catch (error) { console.error(error); }
+      await setDoc(doc(db, "patients", patientId), { ...p, referrals: newReferrals, updatedAt: new Date().toISOString() });
+    } catch (error) {
+      console.error(error);
+      alert("Lỗi khi hủy chỉ định chuyển khoa trên dữ liệu tổng.");
+    }
   };
 
   // Staff Modal handlers
@@ -2570,6 +2634,7 @@ const App: React.FC = () => {
       }
     } catch (error) {
       console.error("Error saving staff:", error);
+      alert("Lỗi khi lưu thông tin nhân sự lên dữ liệu tổng. Thay đổi đã được đưa vào hàng đợi đồng bộ lại.");
     }
   };
 
@@ -2591,6 +2656,7 @@ const App: React.FC = () => {
       }
     } catch (error) {
       console.error("Error deleting staff:", error);
+      alert("Lỗi khi xóa nhân sự trên dữ liệu tổng. Thao tác đã được đưa vào hàng đợi đồng bộ lại.");
     }
   };
 
@@ -2683,7 +2749,14 @@ const App: React.FC = () => {
       createdBy: currentUser.id
     };
 
-    await setDoc(doc(db, "backups", backup.id), backup);
+    try {
+      await setDoc(doc(db, "backups", backup.id), backup);
+    } catch (error) {
+      console.error("Error creating backup:", error);
+      if (!isAuto) {
+        alert("Lỗi khi lưu bản sao lưu lên dữ liệu tổng. Vui lòng thử lại.");
+      }
+    }
   };
 
   // Auto-backup logic: Run when Admin is logged in AND core data has finished loading
@@ -2692,30 +2765,34 @@ const App: React.FC = () => {
     if (!loadedCollections.patients || !loadedCollections.appointments || !loadedCollections.backups) return;
 
     const checkAndAutoBackup = async () => {
-      const now = new Date();
-      
-      // 1. Auto-backup for yesterday
-      const yesterdayDate = new Date(now);
-      yesterdayDate.setDate(yesterdayDate.getDate() - 1);
-      const yesterday = yesterdayDate.toISOString().split('T')[0];
+      try {
+        const now = new Date();
+        
+        // 1. Auto-backup for yesterday
+        const yesterdayDate = new Date(now);
+        yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+        const yesterday = yesterdayDate.toISOString().split('T')[0];
 
-      // Chỉ tạo 1 bản sao lưu hệ thống cho ngày hôm qua
-      const hasBackup = backups.some(b => b.deptId === 'SYSTEM' && b.backupDate === yesterday);
-      if (!hasBackup) {
-        console.log(`Auto-backing up system for ${yesterday}`);
-        await handleCreateBackup('SYSTEM', yesterday, 'Sao lưu hệ thống tự động', true);
-      }
+        // Chỉ tạo 1 bản sao lưu hệ thống cho ngày hôm qua
+        const hasBackup = backups.some(b => b.deptId === 'SYSTEM' && b.backupDate === yesterday);
+        if (!hasBackup) {
+          console.log(`Auto-backing up system for ${yesterday}`);
+          await handleCreateBackup('SYSTEM', yesterday, 'Sao lưu hệ thống tự động', true);
+        }
 
-      // 2. Delete backups older than 5 days
-      const fiveDaysAgoDate = new Date(now);
-      fiveDaysAgoDate.setDate(fiveDaysAgoDate.getDate() - 5);
-      const fiveDaysAgo = fiveDaysAgoDate.toISOString().split('T')[0];
+        // 2. Delete backups older than 5 days
+        const fiveDaysAgoDate = new Date(now);
+        fiveDaysAgoDate.setDate(fiveDaysAgoDate.getDate() - 5);
+        const fiveDaysAgo = fiveDaysAgoDate.toISOString().split('T')[0];
 
-      const oldBackups = backups.filter(b => b.backupDate < fiveDaysAgo);
-      if (oldBackups.length > 0) {
-        console.log(`Deleting ${oldBackups.length} old backups in parallel...`);
-        const deletePromises = oldBackups.map(b => deleteDoc(doc(db, "backups", b.id)));
-        await Promise.all(deletePromises);
+        const oldBackups = backups.filter(b => b.backupDate < fiveDaysAgo);
+        if (oldBackups.length > 0) {
+          console.log(`Deleting ${oldBackups.length} old backups in parallel...`);
+          const deletePromises = oldBackups.map(b => deleteDoc(doc(db, "backups", b.id)).catch(() => {}));
+          await Promise.all(deletePromises);
+        }
+      } catch (e) {
+        console.warn('Auto backup error:', e);
       }
     };
 
@@ -2880,7 +2957,12 @@ const App: React.FC = () => {
   const handleDeleteBackup = async (backupId: string) => {
     if (!db) return;
     if (confirm('Xóa bản sao lưu này?')) {
-      await deleteDoc(doc(db, "backups", backupId));
+      try {
+        await deleteDoc(doc(db, "backups", backupId));
+      } catch (error) {
+        console.error("Error deleting backup:", error);
+        alert("Lỗi khi xóa bản sao lưu trên dữ liệu tổng.");
+      }
     }
   };
 
@@ -2955,13 +3037,22 @@ const App: React.FC = () => {
 
   if (!currentDept && activeTab !== 'ACCOUNT_MANAGER' && activeTab !== 'ACCOUNT_BACKUP') {
     return (
-      <Dashboard 
-        departments={authorizedDepartments} 
-        onSelectDepartment={setCurrentDept} 
-        onLogout={handleLogout}
-        currentUser={currentUser}
-        onManageAccounts={() => setActiveTab('ACCOUNT_MANAGER')}
-      />
+      <>
+        <Dashboard 
+          departments={authorizedDepartments} 
+          onSelectDepartment={setCurrentDept} 
+          onLogout={handleLogout}
+          currentUser={currentUser}
+          onManageAccounts={() => setActiveTab('ACCOUNT_MANAGER')}
+          onOpenExtensionApi={() => setIsExtensionApiModalOpen(true)}
+        />
+        <ExtensionApiModal
+          isOpen={isExtensionApiModalOpen}
+          onClose={() => setIsExtensionApiModalOpen(false)}
+          currentUser={currentUser}
+          activeDate={activeDate}
+        />
+      </>
     );
   }
 
@@ -3000,6 +3091,7 @@ const App: React.FC = () => {
       }
     } catch (error) {
       console.error("Error updating procedures:", error);
+      alert("Lỗi khi lưu danh mục thủ thuật lên dữ liệu tổng. Thay đổi đã được đưa vào hàng đợi đồng bộ lại.");
     }
   };
 
@@ -3028,7 +3120,7 @@ const App: React.FC = () => {
         });
       }
 
-      const updatedPatient = { ...p, status, dischargeDate: dischargeDateIso };
+      const updatedPatient = { ...p, status, dischargeDate: dischargeDateIso, updatedAt: new Date().toISOString() };
       const now = Date.now();
       lastUserActionTimeRef.current = now;
       recentlyUpdatedPatientsRef.current.set(p.id, { patient: updatedPatient, timestamp: now });
@@ -3051,15 +3143,34 @@ const App: React.FC = () => {
       return true;
     } catch (e) { 
       console.error(e);
-      alert("Lỗi khi cập nhật trạng thái bệnh nhân.");
+      alert("Lỗi khi cập nhật trạng thái bệnh nhân lên dữ liệu tổng.");
       return false;
     }
   };
 
-  const isAnyModalOpen = isModalOpen || isPatientEditModalOpen || isStaffModalOpen || isDeptBackupModalOpen || isHisSyncModalOpen || isVerificationModalOpen || !!referralModal;
+  const isAnyModalOpen = isModalOpen || isPatientEditModalOpen || isStaffModalOpen || isDeptBackupModalOpen || isHisSyncModalOpen || isExtensionApiModalOpen || isVerificationModalOpen || !!referralModal;
 
   return (
     <div className="h-screen bg-slate-50 flex flex-col font-sans overflow-hidden">
+      {syncStatus.pendingCount > 0 && (
+        <div className="bg-amber-600 text-white px-6 py-2 text-xs sm:text-sm font-semibold flex items-center justify-between gap-3 shadow-md z-[125] border-b border-amber-700">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <AlertCircle size={18} className="shrink-0 text-amber-100" />
+            <span className="truncate">
+              <strong>Chờ đồng bộ dữ liệu tổng:</strong> Hiện có {syncStatus.pendingCount} thay đổi chưa lưu xong lên máy chủ.{syncStatus.lastError ? ` (${syncStatus.lastError})` : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={syncStatus.isFlushing}
+            onClick={() => flushPendingSyncOps()}
+            className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white text-amber-800 hover:bg-amber-50 text-xs font-black transition-colors cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw size={13} className={syncStatus.isFlushing ? 'animate-spin' : ''} />
+            {syncStatus.isFlushing ? 'Đang đồng bộ...' : 'Đồng bộ lại ngay'}
+          </button>
+        </div>
+      )}
       {isQuotaExceeded && !isSupabaseConfigured() && (
         <div className="bg-amber-600 text-white px-6 py-2.5 text-xs sm:text-sm font-semibold flex items-center justify-between shadow-md z-[120] border-b border-amber-700">
           <div className="flex items-center gap-3">
@@ -3164,6 +3275,18 @@ const App: React.FC = () => {
                   )}
               </div>
               <div className="flex items-center gap-4">
+                  <button
+                    type="button"
+                    disabled={isAnyModalOpen}
+                    onClick={() => {
+                      if (!isAnyModalOpen) setIsExtensionApiModalOpen(true);
+                    }}
+                    className="p-2.5 bg-white text-indigo-600 hover:bg-indigo-50 hover:text-indigo-700 rounded-xl transition-all border border-slate-200 shadow-2xs disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center cursor-pointer"
+                    title="API kết nối Chrome Extension (Xem thông tin thủ thuật)"
+                    aria-label="API Chrome Extension"
+                  >
+                    <Webhook size={20} />
+                  </button>
                   {currentDept && (
                     <button 
                       disabled={isAnyModalOpen}
@@ -3407,6 +3530,7 @@ const App: React.FC = () => {
              scheduleSnapshots={scheduleSnapshots}
              onSaveScheduleSnapshot={handleSaveScheduleSnapshot}
              onUndoAppointmentChange={handleUndoAppointmentChange}
+             onOpenExtensionApi={() => setIsExtensionApiModalOpen(true)}
            />
          )}
 
@@ -3833,6 +3957,14 @@ const App: React.FC = () => {
           onRestoreDepartmentData={handleRestoreDepartmentData}
         />
       )}
+
+      <ExtensionApiModal
+        isOpen={isExtensionApiModalOpen}
+        onClose={() => setIsExtensionApiModalOpen(false)}
+        currentUser={currentUser}
+        activeDate={activeDate}
+        currentDeptId={currentDept?.id}
+      />
     </div>
   );
 };

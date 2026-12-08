@@ -733,7 +733,8 @@ export const QuickScheduleModal: React.FC<QuickScheduleModalProps> = ({
           asst2BusyEnd: asst2BusyEnd,
           restMinutes: restMinutes,
           allowSameAssistant: !!allowSame,
-          isPriority: !!task.isPriority
+          isPriority: !!task.isPriority,
+          updatedAt: new Date().toISOString()
         };
 
         if (db) {

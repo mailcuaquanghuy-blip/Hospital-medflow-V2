@@ -693,7 +693,8 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
       const cleanNote = noteInput.trim() ? noteInput.trim() : null;
       const updatedPatient: Patient = {
         ...selectedPatient,
-        note: cleanNote
+        note: cleanNote,
+        updatedAt: new Date().toISOString()
       };
 
       if (onUpdatePatient) {
@@ -705,6 +706,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
       setIsNoteModalOpen(false);
     } catch (err) {
       console.error("Failed to save patient note:", err);
+      alert("Không thể lưu ghi chú lên dữ liệu tổng. Vui lòng thử lại.");
     } finally {
       setIsSavingNote(false);
     }
@@ -721,7 +723,8 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
       setIsSavingNote(true);
       const updatedPatient: Patient = {
         ...selectedPatient,
-        note: null
+        note: null,
+        updatedAt: new Date().toISOString()
       };
 
       if (onUpdatePatient) {
@@ -733,6 +736,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
       setIsNoteModalOpen(false);
     } catch (err) {
       console.error("Failed to delete patient note:", err);
+      alert("Không thể xóa ghi chú trên dữ liệu tổng. Vui lòng thử lại.");
     } finally {
       setIsSavingNote(false);
     }
@@ -938,6 +942,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
       onUpdateTemplates?.(prev => prev.filter(t => t.id !== templateId));
     } catch (error) {
       console.error("Error deleting template:", error);
+      alert("Không thể xóa mẫu trên dữ liệu tổng. Vui lòng thử lại.");
     }
   };
 
@@ -1256,7 +1261,8 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
           restMinutes,
           allowSameAssistant,
           needsAssistant1,
-          needsAssistant2
+          needsAssistant2,
+          updatedAt: new Date().toISOString()
         };
         return JSON.parse(JSON.stringify(newAppt, (key, value) => value === undefined ? null : value));
       });
@@ -1381,7 +1387,8 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
           restMinutes,
           allowSameAssistant,
           needsAssistant1,
-          needsAssistant2
+          needsAssistant2,
+          updatedAt: new Date().toISOString()
         };
         return JSON.parse(JSON.stringify(newAppt, (key, value) => value === undefined ? null : value));
       });
@@ -1506,7 +1513,8 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
           restMinutes,
           allowSameAssistant,
           needsAssistant1,
-          needsAssistant2
+          needsAssistant2,
+          updatedAt: new Date().toISOString()
         };
         return JSON.parse(JSON.stringify(newAppt, (key, value) => value === undefined ? null : value));
       });
@@ -1591,14 +1599,16 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
       // Link any appointments that do not yet have this templateId
       const apptsNeedingLink = sortedAppts.filter(a => a.templateId !== cleanTemplate.id);
       if (apptsNeedingLink.length > 0) {
-        for (const appt of apptsNeedingLink) {
-          const updatedAppt = { ...appt, templateId: cleanTemplate.id };
-          await setDoc(doc(db, "appointments", appt.id), updatedAppt);
-        }
-        onUpdateAppointments?.(prev => prev.map(a => {
-          const matched = apptsNeedingLink.find(u => u.id === a.id);
-          return matched ? { ...a, templateId: cleanTemplate.id } : a;
-        }));
+        const nowIso = new Date().toISOString();
+        const linkBatch = writeBatch();
+        const linkedMap = new Map<string, Appointment>();
+        apptsNeedingLink.forEach(appt => {
+          const updatedAppt = { ...appt, templateId: cleanTemplate.id, updatedAt: nowIso };
+          linkedMap.set(appt.id, updatedAppt);
+          linkBatch.set(doc(db, "appointments", appt.id), updatedAppt);
+        });
+        await linkBatch.commit();
+        onUpdateAppointments?.(prev => prev.map(a => linkedMap.get(a.id) || a));
       }
 
       alert('Đã lưu các thay đổi vào mẫu!');

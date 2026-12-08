@@ -2,6 +2,7 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import { createExtensionApiRouter } from "./server/extensionApi";
 
 async function startServer() {
   const app = express();
@@ -13,6 +14,7 @@ async function startServer() {
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
   });
+  app.use("/api/ext", createExtensionApiRouter());
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {

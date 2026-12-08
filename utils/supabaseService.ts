@@ -77,7 +77,7 @@ export async function fetchSupabaseTable<T>(tableName: string): Promise<T[] | nu
     const buildQuery = () => {
       let qb = supabase.from(tableName).select('*', { count: 'exact' });
       if (tableName === 'templates') {
-        qb = qb.not('id', 'like', 'snap_%').not('id', 'like', 'bkp_%');
+        qb = qb.not('id', 'like', 'snap_%').not('id', 'like', 'bkp_%').not('id', 'like', 'sys_%');
       }
       return qb;
     };
@@ -107,7 +107,7 @@ export async function fetchSupabaseTable<T>(tableName: string): Promise<T[] | nu
             batchOffsets.map(offset => {
               let qb = supabase.from(tableName).select('*');
               if (tableName === 'templates') {
-                qb = qb.not('id', 'like', 'snap_%').not('id', 'like', 'bkp_%');
+                qb = qb.not('id', 'like', 'snap_%').not('id', 'like', 'bkp_%').not('id', 'like', 'sys_%');
               }
               return qb.range(offset, offset + step - 1);
             })
@@ -129,7 +129,7 @@ export async function fetchSupabaseTable<T>(tableName: string): Promise<T[] | nu
         while (true) {
           let qb = supabase.from(tableName).select('*');
           if (tableName === 'templates') {
-            qb = qb.not('id', 'like', 'snap_%').not('id', 'like', 'bkp_%');
+            qb = qb.not('id', 'like', 'snap_%').not('id', 'like', 'bkp_%').not('id', 'like', 'sys_%');
           }
           const res = await qb.range(from, from + step - 1);
           if (res.error) {
@@ -167,7 +167,7 @@ export async function fetchSupabaseTable<T>(tableName: string): Promise<T[] | nu
 
 export async function saveSupabaseItem(tableName: string, id: string, itemData: any): Promise<boolean> {
   // Save to local storage as continuous fallback (skip appointments and prefixed backup/snapshot rows in templates)
-  if (!(tableName === 'templates' && (id.startsWith('snap_') || id.startsWith('bkp_')))) {
+  if (!(tableName === 'templates' && (id.startsWith('snap_') || id.startsWith('bkp_') || id.startsWith('sys_')))) {
     updateLocalTableCache(tableName, list => {
       const filtered = list.filter(item => item.id !== id);
       filtered.push({ ...itemData, id });
@@ -197,11 +197,17 @@ export async function saveSupabaseItem(tableName: string, id: string, itemData: 
 export async function saveSupabaseBatch(tableName: string, items: Array<{ id: string; data: any }>): Promise<boolean> {
   if (!items || items.length === 0) return true;
 
-  updateLocalTableCache(tableName, list => {
-    const incomingMap = new Map(items.map(i => [i.id, { ...i.data, id: i.id }]));
-    const kept = list.filter(item => !incomingMap.has(item.id));
-    return [...kept, ...Array.from(incomingMap.values())];
-  });
+  const cacheableItems = tableName === 'templates'
+    ? items.filter(i => i?.id && !i.id.startsWith('snap_') && !i.id.startsWith('bkp_') && !i.id.startsWith('sys_'))
+    : items;
+
+  if (cacheableItems.length > 0) {
+    updateLocalTableCache(tableName, list => {
+      const incomingMap = new Map(cacheableItems.map(i => [i.id, { ...i.data, id: i.id }]));
+      const kept = list.filter(item => !incomingMap.has(item.id));
+      return [...kept, ...Array.from(incomingMap.values())];
+    });
+  }
 
   let allSucceeded = true;
   try {
@@ -236,7 +242,7 @@ export async function saveSupabaseBatch(tableName: string, items: Array<{ id: st
 }
 
 export async function deleteSupabaseItem(tableName: string, id: string): Promise<boolean> {
-  if (!(tableName === 'templates' && (id.startsWith('snap_') || id.startsWith('bkp_')))) {
+  if (!(tableName === 'templates' && (id.startsWith('snap_') || id.startsWith('bkp_') || id.startsWith('sys_')))) {
     updateLocalTableCache(tableName, list => list.filter(item => item.id !== id));
   }
 
@@ -261,8 +267,14 @@ export async function deleteSupabaseItem(tableName: string, id: string): Promise
 export async function deleteSupabaseBatch(tableName: string, ids: string[]): Promise<boolean> {
   if (!ids || ids.length === 0) return true;
 
-  const idSet = new Set(ids);
-  updateLocalTableCache(tableName, list => list.filter(item => !idSet.has(item.id)));
+  const cacheableIds = tableName === 'templates'
+    ? ids.filter(id => id && !id.startsWith('snap_') && !id.startsWith('bkp_') && !id.startsWith('sys_'))
+    : ids;
+
+  if (cacheableIds.length > 0) {
+    const idSet = new Set(cacheableIds);
+    updateLocalTableCache(tableName, list => list.filter(item => !idSet.has(item.id)));
+  }
 
   let allSucceeded = true;
   try {

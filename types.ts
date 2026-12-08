@@ -96,6 +96,7 @@ export interface Patient {
   referrals?: PatientReferral[];
   insuranceLevel?: InsuranceLevel | null;
   note?: string | null;
+  updatedAt?: string;
 }
 
 export type ProcedureCategory = 'Lâm sàng' | 'Cận lâm sàng' | 'Hành chính' | 'Khác';
@@ -231,6 +232,7 @@ export interface Appointment {
   needsAssistant2?: boolean;
   isPriority?: boolean;
   isDeleted?: boolean;
+  updatedAt?: string;
 }
 
 export interface Backup {

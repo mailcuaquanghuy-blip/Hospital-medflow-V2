@@ -269,6 +269,7 @@ interface TimelineProps {
   scheduleSnapshots?: ScheduleSnapshot[];
   onSaveScheduleSnapshot?: (deptId: string, date: string) => void;
   onUndoAppointmentChange?: (apptId: string, type: 'NEW' | 'MODIFIED' | 'DELETED', originalAppt?: Appointment) => void;
+  onOpenExtensionApi?: () => void;
 }
 
 export const Timeline: React.FC<TimelineProps> = ({
@@ -291,6 +292,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   scheduleSnapshots = [],
   onSaveScheduleSnapshot,
   onUndoAppointmentChange,
+  onOpenExtensionApi,
 }) => {
   const pixelsPerMinute = 1.8;
   const startHour = 0;       
@@ -2461,6 +2463,21 @@ export const Timeline: React.FC<TimelineProps> = ({
                   <p>
                     Mỗi phần tử trong <span className="font-mono bg-slate-100 px-1 py-0.5 rounded">payload.procedures[]</span> đều kèm sẵn <strong>ngày thực hiện</strong> (<span className="font-mono">executionDate</span> / <span className="font-mono">executionDateDisplay</span>) và <strong>loại thủ thuật</strong> (<span className="font-mono">procedureCategory</span>: <span className="font-mono">"Hành chính"</span>, <span className="font-mono">"Lâm sàng"</span>, <span className="font-mono">"Cận lâm sàng"</span>, <span className="font-mono">"Khác"</span>; cùng cờ <span className="font-mono">isAdministrative</span> / <span className="font-mono">isClinical</span>).
                   </p>
+                  {onOpenExtensionApi && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowHisExtensionGuide(false);
+                          onOpenExtensionApi();
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                      >
+                        <Link2 size={13} />
+                        <span>Mở REST API &amp; Tạo API Key cho Extension</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div className="border border-slate-200 rounded-xl overflow-hidden">
                   <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">

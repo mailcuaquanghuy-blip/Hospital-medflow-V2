@@ -10,7 +10,7 @@ import { calculateAge, getAbbreviation, timeStringToMinutes, getPatientDischarge
 import { DEPARTMENTS } from '../constants';
 import { Appointment, Procedure, Staff } from '../types';
 import { downloadCSV, parseCSV } from '../utils/csvUtils';
-import { db, doc, setDoc } from '../utils/dbService';
+import { db, doc, setDoc, writeBatch } from '../utils/dbService';
 
 
 const getLocalDateString = (isoStr: string | null | undefined): string => {
@@ -486,7 +486,9 @@ export const PatientList: React.FC<PatientListProps> = ({
   const handleConfirmImport = async () => {
     if (!db || hasAnyCodeError || hasAnyBedConflict || hasAnyInvalidDate || validatedCsvPatients.length === 0) return;
     try {
-      const promises = validatedCsvPatients.map(async (item) => {
+      const nowIso = new Date().toISOString();
+      const batch = writeBatch(db);
+      validatedCsvPatients.forEach((item) => {
         const patientId = `p_${Math.random().toString(36).substr(2, 9)}`;
         const yyyyMmDd = convertToYyyyMmDd(item.admissionDate);
         const localDtStr = `${yyyyMmDd}T${item.admissionTime || '08:00'}:00`;
@@ -509,20 +511,21 @@ export const PatientList: React.FC<PatientListProps> = ({
           admittedByDeptId: currentDept.id,
           referrals: [],
           insuranceLevel: item.insuranceLevel || '100%',
-          note: item.note || ''
+          note: item.note || '',
+          updatedAt: nowIso
         };
 
         const cleanPatient = JSON.parse(JSON.stringify(newPatient, (key, value) => value === undefined ? null : value));
-        return setDoc(doc(db, "patients", patientId), cleanPatient);
+        batch.set(doc(db, "patients", patientId), cleanPatient);
       });
 
-      await Promise.all(promises);
+      await batch.commit();
       setIsCsvImportModalOpen(false);
       setCsvPatients([]);
       alert(`Đã nhập thành công ${validatedCsvPatients.length} bệnh nhân vào khoa.`);
     } catch (err) {
       console.error("Error importing patients:", err);
-      alert("Có lỗi xảy ra khi nhập danh sách bệnh nhân. Vui lòng thử lại.");
+      alert("Có lỗi xảy ra khi nhập danh sách bệnh nhân lên dữ liệu tổng. Vui lòng thử lại.");
     }
   };
 

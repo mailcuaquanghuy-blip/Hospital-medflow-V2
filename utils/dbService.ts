@@ -97,7 +97,7 @@ const docWriteChains = new Map<string, Promise<any>>();
 const runSerializedForDoc = <T>(docKey: string, task: () => Promise<T>): Promise<T> => {
   const prev = docWriteChains.get(docKey) || Promise.resolve();
   const next = prev.catch(() => {}).then(task);
-  const wrapped = next.finally(() => {
+  const wrapped = next.catch(() => {}).finally(() => {
     if (docWriteChains.get(docKey) === wrapped) {
       docWriteChains.delete(docKey);
     }
@@ -105,6 +105,14 @@ const runSerializedForDoc = <T>(docKey: string, task: () => Promise<T>): Promise
   docWriteChains.set(docKey, wrapped);
   return next;
 };
+
+// Explicit error thrown when primary master persistence (Supabase) fails after retries
+export class MasterDbPersistError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MasterDbPersistError';
+  }
+}
 
 // Background pending retry queue for transient Supabase network failures
 interface PendingSyncOp {
@@ -117,8 +125,52 @@ interface PendingSyncOp {
   retries: number;
 }
 
+export interface SyncStatusSnapshot {
+  pendingCount: number;
+  failedItems: Array<{ collectionName: string; docId: string; action: 'set' | 'delete'; retries: number }>;
+  lastError: string | null;
+  isFlushing: boolean;
+}
+
 const pendingSyncOps = new Map<string, PendingSyncOp>();
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let isFlushingPendingSync = false;
+let lastSyncError: string | null = null;
+const syncStatusListeners = new Set<(status: SyncStatusSnapshot) => void>();
+
+export const getSyncStatus = (): SyncStatusSnapshot => ({
+  pendingCount: pendingSyncOps.size,
+  failedItems: Array.from(pendingSyncOps.values()).map(op => ({
+    collectionName: op.collectionName,
+    docId: op.docId,
+    action: op.action,
+    retries: op.retries,
+  })),
+  lastError: pendingSyncOps.size > 0 ? lastSyncError : null,
+  isFlushing: isFlushingPendingSync,
+});
+
+const notifySyncStatus = () => {
+  const snapshot = getSyncStatus();
+  syncStatusListeners.forEach(listener => {
+    try {
+      listener(snapshot);
+    } catch (e) {}
+  });
+  if (typeof window !== 'undefined') {
+    try {
+      window.dispatchEvent(new CustomEvent('medflow-sync-status', { detail: snapshot }));
+    } catch (e) {}
+  }
+};
+
+export const subscribeSyncStatus = (listener: (status: SyncStatusSnapshot) => void): (() => void) => {
+  syncStatusListeners.add(listener);
+  listener(getSyncStatus());
+  return () => {
+    syncStatusListeners.delete(listener);
+  };
+};
 
 export const hasPendingSync = (collectionName: string, docId: string): boolean => {
   const norm = normalizeCollectionName(collectionName);
@@ -128,47 +180,73 @@ export const hasPendingSync = (collectionName: string, docId: string): boolean =
   return pendingSyncOps.has(`${norm}:${cleanId}`);
 };
 
-const flushPendingSyncOps = async () => {
-  if (pendingSyncOps.size === 0) return;
-  const entries = Array.from(pendingSyncOps.entries());
-  for (const [key, op] of entries) {
-    try {
-      let ok = false;
-      if (op.action === 'set') {
-        ok = await saveSupabaseItem(op.sbTable, op.sbId, op.data);
-      } else {
-        ok = await deleteSupabaseItem(op.sbTable, op.sbId);
-      }
-      if (ok) {
-        pendingSyncOps.delete(key);
-      } else {
-        op.retries += 1;
-        if (op.retries >= 12) {
-          console.error(`[PendingSync] Giving up after 12 retries on ${key}`);
-          pendingSyncOps.delete(key);
-        }
-      }
-    } catch (e) {
-      op.retries += 1;
-    }
+export const flushPendingSyncOps = async (): Promise<boolean> => {
+  if (pendingSyncOps.size === 0) {
+    lastSyncError = null;
+    notifySyncStatus();
+    return true;
   }
-  if (pendingSyncOps.size > 0) {
-    schedulePendingRetry();
+  if (isFlushingPendingSync) return false;
+  isFlushingPendingSync = true;
+  notifySyncStatus();
+
+  try {
+    const entries = Array.from(pendingSyncOps.entries());
+    for (const [key, op] of entries) {
+      try {
+        let ok = false;
+        if (op.action === 'set') {
+          ok = await saveSupabaseItem(op.sbTable, op.sbId, op.data);
+        } else {
+          ok = await deleteSupabaseItem(op.sbTable, op.sbId);
+        }
+        if (ok) {
+          pendingSyncOps.delete(key);
+        } else {
+          op.retries += 1;
+          lastSyncError = `Không thể đồng bộ ${op.collectionName}/${op.docId} lên dữ liệu tổng.`;
+        }
+      } catch (e: any) {
+        op.retries += 1;
+        lastSyncError = e?.message || `Lỗi kết nối khi đồng bộ ${op.collectionName}/${op.docId}.`;
+      }
+    }
+
+    if (pendingSyncOps.size === 0) {
+      lastSyncError = null;
+      return true;
+    }
+
+    const maxRetries = Math.max(...Array.from(pendingSyncOps.values()).map(o => o.retries));
+    schedulePendingRetry(maxRetries >= 5 ? 15000 : 5000);
+    return false;
+  } finally {
+    isFlushingPendingSync = false;
+    notifySyncStatus();
   }
 };
 
-const schedulePendingRetry = () => {
+const schedulePendingRetry = (delayMs = 5000) => {
   if (retryTimer) return;
   retryTimer = setTimeout(async () => {
     retryTimer = null;
     await flushPendingSyncOps();
-  }, 5000);
+  }, delayMs);
 };
 
-const enqueuePendingSync = (op: Omit<PendingSyncOp, 'retries'>) => {
+const enqueuePendingSync = (op: Omit<PendingSyncOp, 'retries'>, errorMsg?: string) => {
   const key = `${op.collectionName}:${op.docId}`;
   pendingSyncOps.set(key, { ...op, retries: 0 });
-  schedulePendingRetry();
+  if (errorMsg) lastSyncError = errorMsg;
+  notifySyncStatus();
+  schedulePendingRetry(5000);
+};
+
+const clearPendingSyncKey = (key: string) => {
+  if (pendingSyncOps.delete(key)) {
+    if (pendingSyncOps.size === 0) lastSyncError = null;
+    notifySyncStatus();
+  }
 };
 
 if (typeof window !== 'undefined') {
@@ -501,10 +579,11 @@ export const setDoc = async (docRef: any, data: any, options?: any) => {
   await runSerializedForDoc(docKey, async () => {
     const sbOk = await saveSupabaseItem(sbTable, sbId, cleanData);
     if (sbOk) {
-      pendingSyncOps.delete(docKey);
+      clearPendingSyncKey(docKey);
     } else {
-      console.warn(`[Supabase setDoc] Failed to persist ${normColl}/${cleanId}, queued for retry.`);
-      enqueuePendingSync({ collectionName: normColl, docId: cleanId, sbTable, sbId, action: 'set', data: cleanData });
+      const msg = `Không thể lưu ${normColl}/${cleanId} vào dữ liệu tổng (Supabase).`;
+      console.warn(`[Supabase setDoc] ${msg} Đã đưa vào hàng đợi tự động đồng bộ lại.`);
+      enqueuePendingSync({ collectionName: normColl, docId: cleanId, sbTable, sbId, action: 'set', data: cleanData }, msg);
     }
 
     // 4. Mirror to Firestore (awaited if Supabase failed, background otherwise)
@@ -523,6 +602,7 @@ export const setDoc = async (docRef: any, data: any, options?: any) => {
 
     if (!sbOk) {
       await mirrorFirestore();
+      throw new MasterDbPersistError(`Không thể lưu ${normColl}/${cleanId} vào dữ liệu tổng. Thay đổi đã được đưa vào hàng đợi để thử lưu lại.`);
     } else {
       mirrorFirestore();
     }
@@ -536,25 +616,31 @@ export const updateDoc = async (docRef: any, data: any) => {
   const partialData = JSON.parse(JSON.stringify(data, (key, value) => value === undefined ? null : value));
   const docKey = `${normColl}:${cleanId}`;
 
-  // Merge with existing full document so Supabase JSONB 'data' column is NEVER wiped by a partial update
-  const existing = await resolveExistingDoc(normColl, sbTable, sbId, cleanId);
-  const mergedData = existing ? { ...existing, ...partialData, id: cleanId } : { ...partialData, id: cleanId };
-  latestDocCache.set(docKey, mergedData);
+  // Optimistic instant merge if warm in cache
+  const cachedExisting = latestDocCache.get(docKey);
+  if (cachedExisting) {
+    const optimisticMerged = { ...cachedExisting, ...partialData, id: cleanId };
+    latestDocCache.set(docKey, optimisticMerged);
+    dispatchDbChange(normColl, cleanId, optimisticMerged, 'set', 'local');
+    updateLocalCollectionCache(normColl, cleanId, optimisticMerged, 'set');
+  }
 
-  // 1. Instant optimistic update with merged record
-  dispatchDbChange(normColl, cleanId, mergedData, 'set', 'local');
-
-  // 2. Update in localStorage cache (skip appointments to prevent UI freeze)
-  updateLocalCollectionCache(normColl, cleanId, mergedData, 'set');
-
-  // 3. Serialize per-doc write to Supabase
+  // Serialize resolveExistingDoc + merge + Supabase write per doc so back-to-back partial updates never race
   await runSerializedForDoc(docKey, async () => {
+    const existing = await resolveExistingDoc(normColl, sbTable, sbId, cleanId);
+    const mergedData = existing ? { ...existing, ...partialData, id: cleanId } : { ...partialData, id: cleanId };
+    latestDocCache.set(docKey, mergedData);
+
+    dispatchDbChange(normColl, cleanId, mergedData, 'set', 'local');
+    updateLocalCollectionCache(normColl, cleanId, mergedData, 'set');
+
     const sbOk = await saveSupabaseItem(sbTable, sbId, mergedData);
     if (sbOk) {
-      pendingSyncOps.delete(docKey);
+      clearPendingSyncKey(docKey);
     } else {
-      console.warn(`[Supabase updateDoc] Failed updating ${normColl}/${cleanId}, queued for retry.`);
-      enqueuePendingSync({ collectionName: normColl, docId: cleanId, sbTable, sbId, action: 'set', data: mergedData });
+      const msg = `Không thể cập nhật ${normColl}/${cleanId} vào dữ liệu tổng (Supabase).`;
+      console.warn(`[Supabase updateDoc] ${msg} Đã đưa vào hàng đợi tự động đồng bộ lại.`);
+      enqueuePendingSync({ collectionName: normColl, docId: cleanId, sbTable, sbId, action: 'set', data: mergedData }, msg);
     }
 
     // 4. Mirror to Firestore
@@ -571,6 +657,7 @@ export const updateDoc = async (docRef: any, data: any) => {
 
     if (!sbOk) {
       await mirrorFirestore();
+      throw new MasterDbPersistError(`Không thể cập nhật ${normColl}/${cleanId} vào dữ liệu tổng. Thay đổi đã được đưa vào hàng đợi để thử lưu lại.`);
     } else {
       mirrorFirestore();
     }
@@ -594,10 +681,11 @@ export const deleteDoc = async (docRef: any) => {
   await runSerializedForDoc(docKey, async () => {
     const sbOk = await deleteSupabaseItem(sbTable, sbId);
     if (sbOk) {
-      pendingSyncOps.delete(docKey);
+      clearPendingSyncKey(docKey);
     } else {
-      console.warn(`[Supabase deleteDoc] Failed deleting ${normColl}/${cleanId}, queued for retry.`);
-      enqueuePendingSync({ collectionName: normColl, docId: cleanId, sbTable, sbId, action: 'delete' });
+      const msg = `Không thể xóa ${normColl}/${cleanId} trên dữ liệu tổng (Supabase).`;
+      console.warn(`[Supabase deleteDoc] ${msg} Đã đưa vào hàng đợi tự động đồng bộ lại.`);
+      enqueuePendingSync({ collectionName: normColl, docId: cleanId, sbTable, sbId, action: 'delete' }, msg);
     }
 
     // 4. Delete from Firestore
@@ -614,6 +702,7 @@ export const deleteDoc = async (docRef: any) => {
 
     if (!sbOk) {
       await mirrorFirestore();
+      throw new MasterDbPersistError(`Không thể xóa ${normColl}/${cleanId} trên dữ liệu tổng. Thao tác đã được đưa vào hàng đợi để thử lại.`);
     } else {
       mirrorFirestore();
     }
@@ -636,127 +725,166 @@ export const writeBatch = (firestoreDb?: any) => {
     commit: async () => {
       if (operations.length === 0) return;
 
-      const resolvedOps: Array<{
-        normColl: string;
-        sbTable: string;
-        sbId: string;
-        cleanId: string;
-        type: 'set' | 'update' | 'delete';
-        data?: any;
-      }> = [];
+      // Determine all affected document keys and wait for any in-flight per-doc writes before executing batch
+      const touchedKeys = Array.from(
+        new Set(
+          operations.map(op => {
+            const { collectionName, docId } = getRefDetails(op.docRef);
+            const { normColl, cleanId } = resolveTargets(collectionName, docId);
+            return `${normColl}:${cleanId}`;
+          })
+        )
+      );
 
-      for (const op of operations) {
-        const { collectionName, docId } = getRefDetails(op.docRef);
-        const { normColl, sbTable, sbId, cleanId } = resolveTargets(collectionName, docId);
-        const docKey = `${normColl}:${cleanId}`;
+      let releaseBatchBarrier!: () => void;
+      const batchBarrier = new Promise<void>(resolve => {
+        releaseBatchBarrier = resolve;
+      });
+      const priorChains = touchedKeys
+        .map(key => docWriteChains.get(key))
+        .filter(Boolean) as Promise<any>[];
 
-        if (op.type === 'set' || op.type === 'update') {
-          const cleanData = JSON.parse(JSON.stringify(op.data, (key, value) => value === undefined ? null : value));
-          let finalData = cleanData;
-          if (op.type === 'update') {
-            const existing = await resolveExistingDoc(normColl, sbTable, sbId, cleanId);
-            finalData = existing ? { ...existing, ...cleanData, id: cleanId } : { ...cleanData, id: cleanId };
-          } else if (!finalData.id) {
-            finalData.id = cleanId;
+      touchedKeys.forEach(key => {
+        const prev = docWriteChains.get(key) || Promise.resolve();
+        const next = prev.catch(() => {}).then(() => batchBarrier);
+        const wrapped = next.catch(() => {}).finally(() => {
+          if (docWriteChains.get(key) === wrapped) {
+            docWriteChains.delete(key);
           }
-          latestDocCache.set(docKey, finalData);
-          updateLocalCollectionCache(normColl, cleanId, finalData, 'set');
-          dispatchDbChange(normColl, cleanId, finalData, 'set', 'local');
-          resolvedOps.push({ normColl, sbTable, sbId, cleanId, type: op.type, data: finalData });
-        } else {
-          latestDocCache.delete(docKey);
-          updateLocalCollectionCache(normColl, cleanId, null, 'delete');
-          dispatchDbChange(normColl, cleanId, null, 'delete', 'local');
-          resolvedOps.push({ normColl, sbTable, sbId, cleanId, type: 'delete' });
+        });
+        docWriteChains.set(key, wrapped);
+      });
+
+      try {
+        if (priorChains.length > 0) {
+          await Promise.allSettled(priorChains);
         }
-      }
 
-      // 2. Perform chunked Supabase batch upsert / delete AND AWAIT
-      const setsByTable: Record<string, Array<{ id: string; data: any; normColl: string; cleanId: string }>> = {};
-      const deletesByTable: Record<string, Array<{ id: string; normColl: string; cleanId: string }>> = {};
+        const resolvedOps: Array<{
+          normColl: string;
+          sbTable: string;
+          sbId: string;
+          cleanId: string;
+          type: 'set' | 'update' | 'delete';
+          data?: any;
+        }> = [];
 
-      for (const op of resolvedOps) {
-        if (op.type === 'set' || op.type === 'update') {
-          if (!setsByTable[op.sbTable]) setsByTable[op.sbTable] = [];
-          setsByTable[op.sbTable].push({ id: op.sbId, data: op.data, normColl: op.normColl, cleanId: op.cleanId });
-        } else if (op.type === 'delete') {
-          if (!deletesByTable[op.sbTable]) deletesByTable[op.sbTable] = [];
-          deletesByTable[op.sbTable].push({ id: op.sbId, normColl: op.normColl, cleanId: op.cleanId });
+        for (const op of operations) {
+          const { collectionName, docId } = getRefDetails(op.docRef);
+          const { normColl, sbTable, sbId, cleanId } = resolveTargets(collectionName, docId);
+          const docKey = `${normColl}:${cleanId}`;
+
+          if (op.type === 'set' || op.type === 'update') {
+            const cleanData = JSON.parse(JSON.stringify(op.data, (key, value) => value === undefined ? null : value));
+            let finalData = cleanData;
+            if (op.type === 'update') {
+              const existing = await resolveExistingDoc(normColl, sbTable, sbId, cleanId);
+              finalData = existing ? { ...existing, ...cleanData, id: cleanId } : { ...cleanData, id: cleanId };
+            } else if (!finalData.id) {
+              finalData.id = cleanId;
+            }
+            latestDocCache.set(docKey, finalData);
+            updateLocalCollectionCache(normColl, cleanId, finalData, 'set');
+            dispatchDbChange(normColl, cleanId, finalData, 'set', 'local');
+            resolvedOps.push({ normColl, sbTable, sbId, cleanId, type: op.type, data: finalData });
+          } else {
+            latestDocCache.delete(docKey);
+            updateLocalCollectionCache(normColl, cleanId, null, 'delete');
+            dispatchDbChange(normColl, cleanId, null, 'delete', 'local');
+            resolvedOps.push({ normColl, sbTable, sbId, cleanId, type: 'delete' });
+          }
         }
-      }
 
-      const sbTasks: Promise<boolean>[] = [];
-      for (const [table, items] of Object.entries(setsByTable)) {
-        sbTasks.push(
-          saveSupabaseBatch(table, items.map(i => ({ id: i.id, data: i.data }))).then(ok => {
-            if (!ok) {
-              items.forEach(i => enqueuePendingSync({
-                collectionName: i.normColl,
-                docId: i.cleanId,
-                sbTable: table,
-                sbId: i.id,
-                action: 'set',
-                data: i.data
-              }));
-            } else {
-              items.forEach(i => pendingSyncOps.delete(`${i.normColl}:${i.cleanId}`));
-            }
-            return ok;
-          })
-        );
-      }
-      for (const [table, items] of Object.entries(deletesByTable)) {
-        sbTasks.push(
-          deleteSupabaseBatch(table, items.map(i => i.id)).then(ok => {
-            if (!ok) {
-              items.forEach(i => enqueuePendingSync({
-                collectionName: i.normColl,
-                docId: i.cleanId,
-                sbTable: table,
-                sbId: i.id,
-                action: 'delete'
-              }));
-            } else {
-              items.forEach(i => pendingSyncOps.delete(`${i.normColl}:${i.cleanId}`));
-            }
-            return ok;
-          })
-        );
-      }
+        // 2. Perform chunked Supabase batch upsert / delete AND AWAIT
+        const setsByTable: Record<string, Array<{ id: string; data: any; normColl: string; cleanId: string }>> = {};
+        const deletesByTable: Record<string, Array<{ id: string; normColl: string; cleanId: string }>> = {};
 
-      const results = await Promise.all(sbTasks);
-      const allSbOk = results.every(Boolean);
+        for (const op of resolvedOps) {
+          if (op.type === 'set' || op.type === 'update') {
+            if (!setsByTable[op.sbTable]) setsByTable[op.sbTable] = [];
+            setsByTable[op.sbTable].push({ id: op.sbId, data: op.data, normColl: op.normColl, cleanId: op.cleanId });
+          } else if (op.type === 'delete') {
+            if (!deletesByTable[op.sbTable]) deletesByTable[op.sbTable] = [];
+            deletesByTable[op.sbTable].push({ id: op.sbId, normColl: op.normColl, cleanId: op.cleanId });
+          }
+        }
 
-      // 3. Mirror to Firestore (awaited if Supabase batch had any failure, background otherwise)
-      const mirrorFirestore = async () => {
-        try {
-          await ensureAuthReady();
-          const BATCH_SIZE = 450;
-          for (let i = 0; i < resolvedOps.length; i += BATCH_SIZE) {
-            const chunk = resolvedOps.slice(i, i + BATCH_SIZE);
-            const batch = firestoreWriteBatch(db);
-
-            for (const op of chunk) {
-              const fDocRef = firestoreDoc(db, op.normColl, op.cleanId);
-              if (op.type === 'set' || op.type === 'update') {
-                batch.set(fDocRef, op.data, { merge: true });
-              } else if (op.type === 'delete') {
-                batch.delete(fDocRef);
+        const sbTasks: Promise<boolean>[] = [];
+        for (const [table, items] of Object.entries(setsByTable)) {
+          sbTasks.push(
+            saveSupabaseBatch(table, items.map(i => ({ id: i.id, data: i.data }))).then(ok => {
+              if (!ok) {
+                items.forEach(i => enqueuePendingSync({
+                  collectionName: i.normColl,
+                  docId: i.cleanId,
+                  sbTable: table,
+                  sbId: i.id,
+                  action: 'set',
+                  data: i.data
+                }, `Không thể lưu hàng loạt vào bảng ${table}.`));
+              } else {
+                items.forEach(i => clearPendingSyncKey(`${i.normColl}:${i.cleanId}`));
               }
+              return ok;
+            })
+          );
+        }
+        for (const [table, items] of Object.entries(deletesByTable)) {
+          sbTasks.push(
+            deleteSupabaseBatch(table, items.map(i => i.id)).then(ok => {
+              if (!ok) {
+                items.forEach(i => enqueuePendingSync({
+                  collectionName: i.normColl,
+                  docId: i.cleanId,
+                  sbTable: table,
+                  sbId: i.id,
+                  action: 'delete'
+                }, `Không thể xóa hàng loạt trên bảng ${table}.`));
+              } else {
+                items.forEach(i => clearPendingSyncKey(`${i.normColl}:${i.cleanId}`));
+              }
+              return ok;
+            })
+          );
+        }
+
+        const results = await Promise.all(sbTasks);
+        const allSbOk = results.every(Boolean);
+
+        // 3. Mirror to Firestore (awaited if Supabase batch had any failure, background otherwise)
+        const mirrorFirestore = async () => {
+          try {
+            await ensureAuthReady();
+            const BATCH_SIZE = 450;
+            for (let i = 0; i < resolvedOps.length; i += BATCH_SIZE) {
+              const chunk = resolvedOps.slice(i, i + BATCH_SIZE);
+              const batch = firestoreWriteBatch(db);
+
+              for (const op of chunk) {
+                const fDocRef = firestoreDoc(db, op.normColl, op.cleanId);
+                if (op.type === 'set' || op.type === 'update') {
+                  batch.set(fDocRef, op.data, { merge: true });
+                } else if (op.type === 'delete') {
+                  batch.delete(fDocRef);
+                }
+              }
+
+              await Promise.race([
+                batch.commit(),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore batch timeout')), 8000))
+              ]);
             }
+          } catch (err) {}
+        };
 
-            await Promise.race([
-              batch.commit(),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('Firestore batch timeout')), 8000))
-            ]);
-          }
-        } catch (err) {}
-      };
-
-      if (!allSbOk) {
-        await mirrorFirestore();
-      } else {
-        mirrorFirestore();
+        if (!allSbOk) {
+          await mirrorFirestore();
+          throw new MasterDbPersistError('Không thể lưu đầy đủ thay đổi hàng loạt lên dữ liệu tổng. Các mục lỗi đã được đưa vào hàng đợi tự động đồng bộ lại.');
+        } else {
+          mirrorFirestore();
+        }
+      } finally {
+        releaseBatchBarrier();
       }
     }
   } as any;

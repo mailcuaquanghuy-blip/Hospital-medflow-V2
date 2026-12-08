@@ -1,7 +1,7 @@
 
 import React from 'react';
 import { Department, DepartmentType, UserAccount, UserRole } from '../types';
-import { Stethoscope, FlaskConical, HeartPulse, ChevronRight, LayoutGrid, PlusCircle, ShieldCheck, LogOut, Users, Database } from 'lucide-react';
+import { Stethoscope, FlaskConical, HeartPulse, ChevronRight, LayoutGrid, PlusCircle, ShieldCheck, LogOut, Users, Database, Webhook } from 'lucide-react';
 
 interface DeptCardProps {
   dept: Department;
@@ -54,9 +54,10 @@ interface DashboardProps {
   onLogout: () => void;
   currentUser: UserAccount;
   onManageAccounts: () => void;
+  onOpenExtensionApi?: () => void;
 }
 
-export const Dashboard: React.FC<DashboardProps> = ({ departments, onSelectDepartment, onLogout, currentUser, onManageAccounts }) => {
+export const Dashboard: React.FC<DashboardProps> = ({ departments, onSelectDepartment, onLogout, currentUser, onManageAccounts, onOpenExtensionApi }) => {
   const clinicalDepts = departments.filter(d => d.type === DepartmentType.CLINICAL);
   const supportDepts = departments.filter(d => d.type === DepartmentType.SUPPORT);
 
@@ -74,16 +75,25 @@ export const Dashboard: React.FC<DashboardProps> = ({ departments, onSelectDepar
            </div>
 
            <div className="flex items-center gap-3">
-              {currentUser.role === UserRole.ADMIN && (
-                <div className="flex gap-2">
+              <div className="flex gap-2">
+                {onOpenExtensionApi && (
+                  <button
+                    type="button"
+                    onClick={onOpenExtensionApi}
+                    className="flex items-center gap-2 px-4 py-3 bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-indigo-100 transition-all cursor-pointer"
+                  >
+                    <Webhook size={16} /> API Extension
+                  </button>
+                )}
+                {currentUser.role === UserRole.ADMIN && (
                   <button 
                     onClick={onManageAccounts}
                     className="flex items-center gap-2 px-5 py-3 bg-slate-900 text-white rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-slate-800 transition-all shadow-xl shadow-slate-100"
                   >
                     <Users size={16} /> Quản lý Tài khoản
                   </button>
-                </div>
-              )}
+                )}
+              </div>
               <div className="h-10 w-px bg-slate-100 mx-2"></div>
               <div className="text-right">
                 <p className="text-[10px] font-black text-slate-800 uppercase tracking-tight leading-none mb-1">{currentUser.fullName}</p>
