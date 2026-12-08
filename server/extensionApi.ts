@@ -128,14 +128,30 @@ function parseCategoryFilter(raw: unknown): Set<ProcedureCategory> | null {
   return result;
 }
 
-function isAllowedExtensionOrigin(origin: string | undefined, hostHeader: string | undefined): boolean {
+function getEffectiveHosts(req: Request): string[] {
+  const hosts = new Set<string>();
+  const addHeaderHosts = (val: string | string[] | undefined) => {
+    const list = Array.isArray(val) ? val : val ? [val] : [];
+    for (const item of list) {
+      for (const part of item.split(',')) {
+        const trimmed = part.trim();
+        if (trimmed) hosts.add(trimmed);
+      }
+    }
+  };
+  addHeaderHosts(req.headers['x-forwarded-host']);
+  addHeaderHosts(req.headers.host);
+  return Array.from(hosts);
+}
+
+function isAllowedExtensionOrigin(origin: string | undefined, allowedHosts: string[]): boolean {
   if (!origin) return false;
   if (/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) return true;
   if (/^moz-extension:\/\/[0-9a-f-]{8,64}$/i.test(origin)) return true;
 
   try {
     const parsed = new URL(origin);
-    if (hostHeader && parsed.host === hostHeader) {
+    if (allowedHosts.includes(parsed.host)) {
       return true;
     }
   } catch {
@@ -150,20 +166,20 @@ function isAllowedExtensionOrigin(origin: string | undefined, hostHeader: string
 }
 
 function isSameOriginAdminRequest(req: Request): boolean {
-  const hostHeader = req.headers.host;
+  const effectiveHosts = getEffectiveHosts(req);
   const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
   const referer = typeof req.headers.referer === 'string' ? req.headers.referer : '';
 
   if (origin) {
     try {
-      return Boolean(hostHeader && new URL(origin).host === hostHeader);
+      return effectiveHosts.includes(new URL(origin).host);
     } catch {
       return false;
     }
   }
   if (referer) {
     try {
-      return Boolean(hostHeader && new URL(referer).host === hostHeader);
+      return effectiveHosts.includes(new URL(referer).host);
     } catch {
       return false;
     }
@@ -545,7 +561,7 @@ export function createExtensionApiRouter(): express.Router {
 
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     if (origin) {
-      if (isAllowedExtensionOrigin(origin, req.headers.host)) {
+      if (isAllowedExtensionOrigin(origin, getEffectiveHosts(req))) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -1067,6 +1083,10 @@ export function createExtensionApiRouter(): express.Router {
     } catch {
       return res.status(500).json({ ok: false, error: 'Không thể tải danh sách bệnh nhân.' });
     }
+  });
+
+  router.use((_req: Request, res: Response) => {
+    return res.status(404).json({ ok: false, error: 'Endpoint API Extension không tồn tại.' });
   });
 
   return router;

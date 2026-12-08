@@ -67,14 +67,35 @@ export const ExtensionApiModal: React.FC<ExtensionApiModalProps> = ({
   const isAdmin = currentUser?.role === UserRole.ADMIN;
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-medflow-url';
 
+  const readJsonSafely = async (res: Response): Promise<any | null> => {
+    const rawText = await res.text();
+    if (!rawText) return null;
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      return null;
+    }
+  };
+
+  const formatApiFailure = (res: Response, data: any, fallback: string): string => {
+    if (data?.error) return data.error;
+    if (res.status === 404) {
+      return 'Máy chủ API (/api/ext) chưa phản hồi (HTTP 404). Vui lòng deploy lại ứng dụng sau khi cập nhật cấu hình Vercel/Server.';
+    }
+    if (res.status >= 500) {
+      return `Lỗi máy chủ API (HTTP ${res.status}).`;
+    }
+    return fallback;
+  };
+
   const loadStatus = async () => {
     setStatusLoading(true);
     setStatusError(null);
     try {
       const res = await fetch('/api/ext/admin/status', { method: 'GET' });
-      const data = await res.json();
+      const data = await readJsonSafely(res);
       if (!res.ok || !data?.ok) {
-        setStatusError(data?.error || 'Không thể kiểm tra trạng thái API.');
+        setStatusError(formatApiFailure(res, data, 'Không thể kiểm tra trạng thái API.'));
       } else {
         setKeyStatus({
           isConfigured: Boolean(data.isConfigured),
@@ -115,9 +136,9 @@ export const ExtensionApiModal: React.FC<ExtensionApiModalProps> = ({
           password: adminPassword,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafely(res);
       if (!res.ok || !data?.ok || !data?.apiKey) {
-        setKeyActionError(data?.error || 'Không thể tạo API Key mới.');
+        setKeyActionError(formatApiFailure(res, data, 'Không thể tạo API Key mới.'));
       } else {
         setGeneratedKey(data.apiKey);
         setTestApiKey(data.apiKey);
@@ -148,9 +169,9 @@ export const ExtensionApiModal: React.FC<ExtensionApiModalProps> = ({
           password: adminPassword,
         }),
       });
-      const data = await res.json();
+      const data = await readJsonSafely(res);
       if (!res.ok || !data?.ok) {
-        setKeyActionError(data?.error || 'Không thể thu hồi API Key.');
+        setKeyActionError(formatApiFailure(res, data, 'Không thể thu hồi API Key.'));
       } else {
         setGeneratedKey(null);
         setTestApiKey('');
@@ -184,13 +205,15 @@ export const ExtensionApiModal: React.FC<ExtensionApiModalProps> = ({
         fetch('/api/ext/health', { headers }),
         fetch(`/api/ext/procedures?${params.toString()}`, { headers }),
       ]);
-      const healthData = await healthRes.json();
-      const procData = await procRes.json();
+      const [healthData, procData] = await Promise.all([
+        readJsonSafely(healthRes),
+        readJsonSafely(procRes),
+      ]);
 
       if (!healthRes.ok || !healthData?.ok) {
-        setTestError(healthData?.error || `HTTP ${healthRes.status}`);
+        setTestError(formatApiFailure(healthRes, healthData, `HTTP ${healthRes.status}`));
       } else if (!procRes.ok || !procData?.ok) {
-        setTestError(procData?.error || `HTTP ${procRes.status}`);
+        setTestError(formatApiFailure(procRes, procData, `HTTP ${procRes.status}`));
       } else {
         setTestResult({
           health: healthData,
