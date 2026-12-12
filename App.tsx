@@ -25,7 +25,7 @@ import { BackupManager } from './components/BackupManager';
 import { DepartmentBackupModal } from './components/DepartmentBackupModal';
 import { HisSyncModal } from './components/HisSyncModal';
 import { ExtensionApiModal } from './components/ExtensionApiModal';
-import { HisIncomingPatient, buildTimelineHisSyncPayload, buildTimelineDeviationsHisSyncPayload } from './utils/hisSyncUtils';
+import { HisIncomingPatient, buildTimelineHisSyncPayload, buildTimelineDeviationsHisSyncPayload, validateHisSyncContext, formatPatientDateDdMmYyyy } from './utils/hisSyncUtils';
 import { BatchLoadOptions } from './components/BatchLoadModal';
 import { Button } from './components/Button';
 import { DateTimePicker } from './components/DateTimePicker';
@@ -247,6 +247,10 @@ const App: React.FC = () => {
     patients: HisIncomingPatient[];
     deptId?: string;
     deptName?: string;
+    hisDeptName?: string;
+    activeDate?: string;
+    workingDate?: string;
+    hisWorkingDate?: string;
     receivedAt: number;
   } | null>(null);
   const [hisSyncBridgeStatus, setHisSyncBridgeStatus] = useState<{
@@ -302,6 +306,31 @@ const App: React.FC = () => {
   useEffect(() => {
     const processIncomingSync = (payload: any, replyTarget?: Window | null) => {
       if (!payload || !Array.isArray(payload.patients)) return;
+      const ctx = timelineBridgeDataRef.current;
+      const ctxCheck = validateHisSyncContext(payload, ctx.currentDept, ctx.activeDate);
+      if (!ctxCheck.ok) {
+        setHisSyncIncomingBatch(null);
+        setHisSyncBridgeStatus({
+          status: 'error',
+          message: ctxCheck.error || 'Khoa hoặc ngày làm việc không khớp. Không thể đồng bộ danh sách bệnh nhân.',
+          extensionDetected: true,
+          updatedAt: Date.now()
+        });
+        setIsHisSyncModalOpen(true);
+        try {
+          (replyTarget || window).postMessage({
+            type: 'MEDFLOW_SYNC_REJECTED',
+            reason: ctxCheck.reason,
+            error: ctxCheck.error,
+            expectedDeptId: ctxCheck.expectedDeptId,
+            expectedDeptName: ctxCheck.expectedDeptName,
+            expectedDate: ctxCheck.expectedDateIso,
+            expectedDateDisplay: ctxCheck.expectedDateDisplay
+          }, window.location.origin);
+        } catch (e) {}
+        return;
+      }
+
       setHisSyncBridgeStatus({
         status: 'received',
         extensionDetected: true,
@@ -311,6 +340,10 @@ const App: React.FC = () => {
         patients: payload.patients,
         deptId: payload.deptId,
         deptName: payload.deptName,
+        hisDeptName: payload.hisDeptName,
+        activeDate: payload.activeDate,
+        workingDate: payload.workingDate,
+        hisWorkingDate: payload.hisWorkingDate,
         receivedAt: Date.now()
       });
       setIsHisSyncModalOpen(true);
@@ -318,9 +351,11 @@ const App: React.FC = () => {
         (replyTarget || window).postMessage({
           type: 'MEDFLOW_SYNC_ACK',
           receivedCount: payload.patients.length,
-          currentDeptId: currentDept?.id || null,
-          currentDeptName: currentDept?.name || null
-        }, '*');
+          currentDeptId: ctx.currentDept?.id || null,
+          currentDeptName: ctx.currentDept?.name || null,
+          activeDate: ctx.activeDate,
+          activeDateDisplay: formatPatientDateDdMmYyyy(ctx.activeDate)
+        }, window.location.origin);
       } catch (e) {}
     };
 
@@ -393,9 +428,11 @@ const App: React.FC = () => {
     };
 
     const handleWindowMessage = (event: MessageEvent) => {
+      if (event.source !== window && event.origin !== window.location.origin) return;
       const msg = event.data;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'MEDFLOW_SYNC_PING' || msg.type === 'MEDFLOW_EXTENSION_READY') {
+        const ctx = timelineBridgeDataRef.current;
         setHisSyncBridgeStatus(prev => ({
           ...prev,
           extensionDetected: true
@@ -403,12 +440,13 @@ const App: React.FC = () => {
         try {
           (event.source as Window | null)?.postMessage?.({
             type: 'MEDFLOW_SYNC_PONG',
-            version: '1.1',
+            version: '1.2',
             loggedIn: Boolean(currentUser),
-            currentDeptId: currentDept?.id || null,
-            currentDeptName: currentDept?.name || null,
-            activeDate
-          }, '*');
+            currentDeptId: ctx.currentDept?.id || null,
+            currentDeptName: ctx.currentDept?.name || null,
+            activeDate: ctx.activeDate,
+            activeDateDisplay: formatPatientDateDdMmYyyy(ctx.activeDate)
+          }, window.location.origin);
         } catch (e) {}
       } else if (msg.type === 'MEDFLOW_SYNC_PROGRESS') {
         setHisSyncBridgeStatus({
@@ -3668,7 +3706,7 @@ const App: React.FC = () => {
           onApplyBatchPatients={handleBatchSavePatients}
           onSyncCompleted={(summary) => {
             try {
-              window.postMessage({ type: 'MEDFLOW_SYNC_DONE', ...summary }, '*');
+              window.postMessage({ type: 'MEDFLOW_SYNC_DONE', ...summary }, window.location.origin);
             } catch (e) {}
           }}
         />

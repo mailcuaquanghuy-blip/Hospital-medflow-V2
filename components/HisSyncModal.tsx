@@ -8,6 +8,7 @@ import {
   HisSyncFieldKey,
   HIS_SYNC_FIELD_OPTIONS,
   compareHisPatientsWithMedFlow,
+  validateHisSyncContext,
   isPatientActiveOrDischargedOnDate,
   isValidDdMmYyyy,
   ddMmYyyyAndTimeToIso,
@@ -36,6 +37,10 @@ interface HisSyncModalProps {
     patients: HisIncomingPatient[];
     deptId?: string;
     deptName?: string;
+    hisDeptName?: string;
+    activeDate?: string;
+    workingDate?: string;
+    hisWorkingDate?: string;
     receivedAt: number;
   } | null;
   bridgeStatus?: HisBridgeStatus;
@@ -46,18 +51,26 @@ interface HisSyncModalProps {
 
 type SyncSubTab = 'MISMATCHED' | 'NEW' | 'MATCHED' | 'MISSING_IN_HIS';
 
-const EXTENSION_SNIPPET = `// Thêm vào content script chạy trên trang MedFlow (manifest.json matches URL MedFlow)
+const EXTENSION_SNIPPET = `// 1) content-medflow.js (chạy trên tab MedFlow)
 window.addEventListener('message', (event) => {
-  if (event.source !== window || !event.data) return;
-  if (event.data.type === 'MEDFLOW_REQUEST_HIS_SYNC') {
-    const { requestId, deptId, deptName } = event.data;
-    window.postMessage({ type: 'MEDFLOW_SYNC_PROGRESS', message: 'Đang lấy dữ liệu từ tab VNPT-HIS...' }, '*');
-    chrome.runtime.sendMessage({ action: 'SCRAPE_HIS_PATIENTS', deptId, deptName, requestId }, (res) => {
+  if (event.source !== window || event.origin !== window.location.origin || !event.data) return;
+  if (event.data.type !== 'MEDFLOW_REQUEST_HIS_SYNC') return;
+
+  const { requestId, deptId, deptName, activeDate, activeDateDisplay } = event.data;
+  window.postMessage(
+    { type: 'MEDFLOW_SYNC_PROGRESS', message: 'Đang kiểm tra khoa, ngày làm việc và đọc danh sách bệnh nhân từ VNPT-HIS...' },
+    window.location.origin
+  );
+
+  chrome.runtime.sendMessage(
+    { action: 'SCRAPE_HIS_PATIENTS', requestId, deptId, deptName, activeDate, activeDateDisplay },
+    (res) => {
       if (chrome.runtime.lastError || !res?.ok) {
         window.postMessage({
           type: 'MEDFLOW_SYNC_ERROR',
-          error: res?.error || 'Không tìm thấy tab VNPT-HIS đang mở hoặc phiên đăng nhập đã hết hạn.'
-        }, '*');
+          requestId,
+          error: res?.error || 'Không tìm thấy tab VNPT-HIS hoặc không đúng khoa / ngày làm việc hiện tại.'
+        }, window.location.origin);
         return;
       }
       window.postMessage({
@@ -65,13 +78,15 @@ window.addEventListener('message', (event) => {
         requestId,
         deptId,
         deptName,
+        hisDeptName: res.hisDeptName,
+        activeDate,
+        hisWorkingDate: res.hisWorkingDate,
         patients: res.patients
-      }, '*');
-    });
-  }
+      }, window.location.origin);
+    }
+  );
 });
-// Gợi ý: báo cho MedFlow biết Extension đã sẵn sàng
-window.postMessage({ type: 'MEDFLOW_EXTENSION_READY', version: '1.1' }, '*');`;
+window.postMessage({ type: 'MEDFLOW_EXTENSION_READY', version: '1.2' }, window.location.origin);`;
 
 export const HisSyncModal: React.FC<HisSyncModalProps> = ({
   isOpen,
@@ -104,8 +119,9 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
     return clinicalDepts[0]?.id || 'dept_phcn';
   };
 
-  const [targetDeptId, setTargetDeptId] = useState<string>(() => resolveDeptId(incomingBatch?.deptId, incomingBatch?.deptName));
+  const [targetDeptId, setTargetDeptId] = useState<string>(() => resolveDeptId(currentDept?.id, currentDept?.name));
   const [rawIncoming, setRawIncoming] = useState<HisIncomingPatient[] | null>(null);
+  const [contextMismatchError, setContextMismatchError] = useState<string | null>(null);
   const [mismatchedRows, setMismatchedRows] = useState<HisMismatchItem[]>([]);
   const [newRows, setNewRows] = useState<HisNewPatientItem[]>([]);
   const [selectedMismatchIds, setSelectedMismatchIds] = useState<Set<string>>(new Set());
@@ -137,30 +153,39 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
     setSelectedSyncFields(new Set());
   };
 
+  const activeDateDisplay = useMemo(() => formatPatientDateDdMmYyyy(activeDate), [activeDate]);
+
   const requestSyncFromExtension = (deptIdToRequest: string, resetCurrentData = false) => {
     if (resetCurrentData) {
       setRawIncoming(null);
+      setContextMismatchError(null);
       onRequestSyncReset?.();
     }
     setIsWaitingTimedOut(false);
     const deptObj = DEPARTMENTS.find(d => d.id === deptIdToRequest);
+    const dateDisplay = formatPatientDateDdMmYyyy(activeDate);
     const payload = {
       type: 'MEDFLOW_REQUEST_HIS_SYNC',
       requestId: `sync_${Date.now()}`,
       deptId: deptIdToRequest,
       deptName: deptObj?.name || '',
+      workingDeptId: currentDept?.id || deptIdToRequest,
+      workingDeptName: currentDept?.name || deptObj?.name || '',
       activeDate: activeDate || '',
+      activeDateDisplay: dateDisplay || '',
+      workingDate: activeDate || '',
+      workingDateDisplay: dateDisplay || '',
       source: 'MEDFLOW_BUTTON'
     };
     try {
-      window.postMessage(payload, '*');
+      window.postMessage(payload, window.location.origin);
       window.dispatchEvent(new CustomEvent('medflow-request-his-sync', { detail: payload }));
     } catch (e) {}
   };
 
   // Detect if extension didn't reply within 4 seconds while waiting
   useEffect(() => {
-    if (!isOpen || rawIncoming) {
+    if (!isOpen || rawIncoming || contextMismatchError) {
       setIsWaitingTimedOut(false);
       return;
     }
@@ -175,26 +200,37 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
       }
     }, 4000);
     return () => clearTimeout(timer);
-  }, [isOpen, rawIncoming, bridgeStatus?.status, bridgeStatus?.updatedAt]);
+  }, [isOpen, rawIncoming, contextMismatchError, bridgeStatus?.status, bridgeStatus?.updatedAt]);
 
-  // Sync targetDeptId & request data from Extension if opened directly
+  // Sync targetDeptId & request data from Extension (strictly matched to currentDept + activeDate)
   useEffect(() => {
     if (!isOpen) return;
+    const activeDeptId = currentDept && currentDept.type === DepartmentType.CLINICAL
+      ? currentDept.id
+      : (clinicalDepts[0]?.id || 'dept_phcn');
+    const activeDeptObj = DEPARTMENTS.find(d => d.id === activeDeptId) || currentDept;
+
     if (incomingBatch && incomingBatch.patients) {
-      const resolvedId = resolveDeptId(incomingBatch.deptId, incomingBatch.deptName);
-      setTargetDeptId(resolvedId);
+      const check = validateHisSyncContext(incomingBatch, activeDeptObj, activeDate);
+      if (!check.ok) {
+        setTargetDeptId(activeDeptId);
+        setRawIncoming(null);
+        setContextMismatchError(check.error || 'Khoa hoặc ngày làm việc không khớp với phiên MedFlow hiện tại.');
+        setIsWaitingTimedOut(false);
+        return;
+      }
+      setContextMismatchError(null);
+      setTargetDeptId(activeDeptId);
       setRawIncoming(incomingBatch.patients);
       setIsWaitingTimedOut(false);
       setShowBridgeGuide(false);
     } else {
-      const resolvedId = currentDept && currentDept.type === DepartmentType.CLINICAL
-        ? currentDept.id
-        : (clinicalDepts[0]?.id || 'dept_phcn');
+      setContextMismatchError(null);
       setRawIncoming(null);
-      setTargetDeptId(resolvedId);
-      requestSyncFromExtension(resolvedId);
+      setTargetDeptId(activeDeptId);
+      requestSyncFromExtension(activeDeptId);
     }
-  }, [isOpen, incomingBatch]);
+  }, [isOpen, incomingBatch, currentDept?.id, activeDate]);
 
   // Compute comparison snapshot when rawIncoming, targetDeptId, or activeDate changes
   const comparison = useMemo(() => {
@@ -316,6 +352,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
     const counts: Record<HisSyncFieldKey, number> = {
       code: 0,
       name: 0,
+      gender: 0,
       yob: 0,
       bedNumber: 0,
       admissionDate: 0,
@@ -362,13 +399,14 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
       ...row.existingPatient,
       code: fields.has('code') ? row.code.trim() : row.existingPatient.code,
       name: fields.has('name') ? (row.name.trim() || row.existingPatient.name) : row.existingPatient.name,
+      gender: fields.has('gender') ? (row.gender || row.existingPatient.gender) : row.existingPatient.gender,
       dob: nextDob,
       bedNumber: fields.has('bedNumber') ? (row.bedNumber || '').trim() : row.existingPatient.bedNumber,
       insuranceLevel: fields.has('insuranceLevel')
         ? (row.insuranceLevel || row.existingPatient.insuranceLevel || '100%')
         : (row.existingPatient.insuranceLevel || '100%'),
       admissionDate: nextAdmissionDate
-      // gender, roomNumber, bedType, status, dischargeDate intentionally preserved untouched
+      // roomNumber, bedType, status, dischargeDate intentionally preserved untouched
     };
   };
 
@@ -522,31 +560,42 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
             </div>
             <div>
               <h3 className="text-base sm:text-lg font-black text-slate-800 uppercase tracking-tight">
-                Đồng bộ & Đối chiếu bệnh nhân VNPT-HIS
+                Đồng bộ &amp; Đối chiếu bệnh nhân VNPT-HIS
               </h3>
-              <p className="text-xs text-slate-500 font-semibold flex items-center gap-2 mt-0.5">
-                <span>Khoa đối chiếu:</span>
-                <select
-                  value={targetDeptId}
-                  onChange={e => {
-                    const nextDeptId = e.target.value;
-                    setTargetDeptId(nextDeptId);
-                    if (!rawIncoming) {
-                      requestSyncFromExtension(nextDeptId);
-                    }
-                  }}
-                  className="bg-slate-100 hover:bg-slate-200/70 text-slate-800 font-black px-2.5 py-0.5 rounded-lg border border-slate-200 outline-none cursor-pointer text-xs"
-                >
-                  {clinicalDepts.map(d => (
-                    <option key={d.id} value={d.id}>{d.name}</option>
-                  ))}
-                </select>
+              <div className="text-xs text-slate-500 font-semibold flex flex-wrap items-center gap-2 mt-0.5">
+                <span>Khoa đang làm việc:</span>
+                {currentDept && currentDept.type === DepartmentType.CLINICAL ? (
+                  <span className="bg-sky-50 text-sky-900 font-black px-2.5 py-0.5 rounded-lg border border-sky-200 text-xs">
+                    {currentDept.name}
+                  </span>
+                ) : (
+                  <select
+                    value={targetDeptId}
+                    onChange={e => {
+                      const nextDeptId = e.target.value;
+                      setTargetDeptId(nextDeptId);
+                      if (!rawIncoming) {
+                        requestSyncFromExtension(nextDeptId);
+                      }
+                    }}
+                    className="bg-slate-100 hover:bg-slate-200/70 text-slate-800 font-black px-2.5 py-0.5 rounded-lg border border-slate-200 outline-none cursor-pointer text-xs"
+                  >
+                    {clinicalDepts.map(d => (
+                      <option key={d.id} value={d.id}>{d.name}</option>
+                    ))}
+                  </select>
+                )}
+                {activeDateDisplay && (
+                  <span className="bg-slate-100 text-slate-800 font-black px-2.5 py-0.5 rounded-lg border border-slate-200 text-xs font-mono">
+                    Ngày: {activeDateDisplay}
+                  </span>
+                )}
                 {targetDept && (
                   <span className="text-[11px] text-slate-400">
                     ({treatingOnlyCount} đang ĐT{dischargedOnDateCount > 0 ? ` + ${dischargedOnDateCount} ra viện hôm nay` : ''} trên MedFlow)
                   </span>
                 )}
-              </p>
+              </div>
             </div>
           </div>
 
@@ -575,17 +624,17 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
         {/* Body */}
         {!rawIncoming ? (
           <div className="flex-1 flex flex-col items-center justify-center py-8 px-4 text-center space-y-4 overflow-y-auto">
-            {bridgeStatus?.status === 'error' ? (
+            {(contextMismatchError || bridgeStatus?.status === 'error') ? (
               <>
                 <div className="w-14 h-14 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center shadow-xs">
                   <AlertTriangle size={26} />
                 </div>
                 <div className="space-y-1.5 max-w-md">
                   <h4 className="text-sm font-black text-rose-700 uppercase tracking-tight">
-                    Extension VNPT-HIS báo lỗi đồng bộ
+                    Không thể đồng bộ danh sách bệnh nhân
                   </h4>
                   <p className="text-xs text-slate-600 leading-relaxed font-medium">
-                    {bridgeStatus.message}
+                    {contextMismatchError || bridgeStatus?.message}
                   </p>
                 </div>
               </>
@@ -599,7 +648,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                     Chưa nhận được phản hồi từ Extension VNPT-HIS
                   </h4>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    MedFlow đã gửi lệnh lấy dữ liệu trực tiếp (<code className="px-1.5 py-0.5 bg-slate-100 rounded text-slate-700 font-mono text-[11px]">MEDFLOW_REQUEST_HIS_SYNC</code>). Hãy đảm bảo tab <strong>VNPT-HIS</strong> đang mở và Extension của bạn đã gắn script lắng nghe trên trang MedFlow.
+                    MedFlow đã gửi lệnh lấy dữ liệu trực tiếp (<code className="px-1.5 py-0.5 bg-slate-100 rounded text-slate-700 font-mono text-[11px]">MEDFLOW_REQUEST_HIS_SYNC</code>). Hãy đảm bảo tab <strong>VNPT-HIS</strong> đang mở đúng <strong>{targetDept?.name}</strong> ngày <strong>{activeDateDisplay}</strong> và Extension đã gắn script lắng nghe trên trang MedFlow.
                   </p>
                 </div>
               </>
@@ -617,7 +666,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                   <p className="text-xs text-slate-500 leading-relaxed">
                     {bridgeStatus?.status === 'progress' && bridgeStatus.message
                       ? bridgeStatus.message
-                      : `Đang kết nối tới tab VNPT-HIS để đọc danh sách bệnh nhân ${targetDept?.name || ''}...`}
+                      : `Đang kết nối tới tab VNPT-HIS để đối chiếu ${targetDept?.name || ''} (Ngày ${activeDateDisplay || ''})...`}
                   </p>
                 </div>
               </>
@@ -630,10 +679,10 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                 className="px-4 py-2 rounded-xl text-xs font-black bg-sky-600 hover:bg-sky-700 text-white shadow-sm flex items-center gap-2 transition-all cursor-pointer active:scale-95"
               >
                 <RefreshCw size={14} />
-                <span>{isWaitingTimedOut || bridgeStatus?.status === 'error' ? 'Thử đồng bộ lại' : 'Gửi lại yêu cầu đồng bộ'}</span>
+                <span>{isWaitingTimedOut || contextMismatchError || bridgeStatus?.status === 'error' ? 'Thử đồng bộ lại' : 'Gửi lại yêu cầu đồng bộ'}</span>
               </button>
 
-              {(isWaitingTimedOut || bridgeStatus?.status === 'error') && (
+              {(isWaitingTimedOut || contextMismatchError || bridgeStatus?.status === 'error') && (
                 <button
                   type="button"
                   onClick={() => setShowBridgeGuide(prev => !prev)}
@@ -751,7 +800,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
               </div>
 
               <div className="text-[11px] text-slate-500 font-semibold">
-                Tổng HIS gửi: <strong className="text-slate-800">{rawIncoming.length} BN</strong> • Bỏ qua Giới tính &amp; Loại giường
+                Tổng HIS gửi: <strong className="text-slate-800">{rawIncoming.length} BN</strong> · Đồng bộ cả Giới tính · Bỏ qua Loại giường
               </div>
             </div>
 
@@ -865,7 +914,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                   </div>
                 ) : (
                   <div className="flex-1 border border-slate-200 rounded-2xl overflow-auto shadow-inner scrollbar-thin">
-                    <table className="min-w-[1380px] w-full text-sm text-left border-collapse table-fixed">
+                    <table className="min-w-[1490px] w-full text-sm text-left border-collapse table-fixed">
                       <thead className="bg-slate-50 text-slate-500 font-bold sticky top-0 z-20 text-[11px] uppercase tracking-wider border-b border-slate-200">
                         <tr>
                           <th className="p-3 w-[44px] text-center">
@@ -887,6 +936,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                             Mã bệnh án {selectedSyncFields.has('code') && <span className="text-rose-500">*</span>}
                           </th>
                           <th className={`p-3 w-[210px] ${!selectedSyncFields.has('name') ? 'opacity-45' : ''}`}>Họ tên bệnh nhân</th>
+                          <th className={`p-3 w-[95px] text-center ${!selectedSyncFields.has('gender') ? 'opacity-45' : ''}`}>Giới tính</th>
                           <th className={`p-3 w-[95px] text-center ${!selectedSyncFields.has('yob') ? 'opacity-45' : ''}`}>Năm sinh</th>
                           <th className={`p-3 w-[95px] text-center ${!selectedSyncFields.has('bedNumber') ? 'opacity-45' : ''}`}>Số giường</th>
                           <th className={`p-3 w-[125px] text-center ${!selectedSyncFields.has('admissionDate') ? 'opacity-45' : ''}`}>Ngày vào</th>
@@ -953,6 +1003,24 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                                 {hasDiff('name') && (
                                   <div className="text-[10px] text-slate-400 line-through mt-0.5 truncate" title={getOldVal('name')}>
                                     Cũ: {getOldVal('name')}
+                                  </div>
+                                )}
+                              </td>
+                              <td className={`p-2.5 ${!selectedSyncFields.has('gender') ? 'opacity-50 bg-slate-50/70' : ''}`} title={!selectedSyncFields.has('gender') ? 'Bỏ chọn đồng bộ: giữ nguyên Giới tính hiện tại trên MedFlow' : undefined}>
+                                <select
+                                  disabled={item.synced}
+                                  value={item.gender}
+                                  onChange={e => updateMismatchField(item.syncId, 'gender', e.target.value as 'Nam' | 'Nữ')}
+                                  className={`w-full text-xs p-2 border rounded-xl font-bold text-center outline-none ${
+                                    hasDiff('gender') && selectedSyncFields.has('gender') ? 'border-amber-400 bg-amber-50 text-amber-900' : 'border-slate-200 bg-white text-slate-800'
+                                  }`}
+                                >
+                                  <option value="Nam">Nam</option>
+                                  <option value="Nữ">Nữ</option>
+                                </select>
+                                {hasDiff('gender') && (
+                                  <div className="text-[10px] text-slate-400 line-through text-center mt-0.5">
+                                    Cũ: {getOldVal('gender')}
                                   </div>
                                 )}
                               </td>
@@ -1129,7 +1197,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                     <UserPlus size={16} className="text-sky-600 shrink-0" />
                     {pendingNewCount > 0 ? (
                       <span>
-                        Phát hiện <strong>{pendingNewCount}</strong> bệnh nhân mới trên VNPT-HIS chưa có trong MedFlow. Bạn có muốn đồng bộ thêm vào khoa không? <em className="text-sky-700">(Vui lòng tự kiểm tra/điền Giới tính &amp; Loại giường)</em>
+                        Phát hiện <strong>{pendingNewCount}</strong> bệnh nhân mới trên VNPT-HIS chưa có trong MedFlow. Bạn có muốn đồng bộ thêm vào khoa không? <em className="text-sky-700">(Đã tự lấy Giới tính từ HIS nếu có · Vui lòng chọn Loại giường phù hợp)</em>
                       </span>
                     ) : (
                       <span className="text-emerald-700 font-bold">Đã thêm xong tất cả bệnh nhân mới!</span>
@@ -1188,7 +1256,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                           <th className="p-3 w-[48px] text-center">STT</th>
                           <th className="p-3 w-[145px]">Mã bệnh án <span className="text-rose-500">*</span></th>
                           <th className="p-3 w-[210px]">Họ tên bệnh nhân</th>
-                          <th className="p-3 w-[105px]">Giới tính <span className="text-amber-500 text-[9px]">(Tự k.tra)</span></th>
+                          <th className="p-3 w-[105px]">Giới tính</th>
                           <th className="p-3 w-[95px] text-center">Năm sinh</th>
                           <th className="p-3 w-[95px] text-center">Số giường</th>
                           <th className="p-3 w-[155px]">Loại giường <span className="text-amber-500 text-[9px]">(Tự điền)</span></th>
@@ -1392,6 +1460,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                         <th className="p-3 w-14 text-center">STT</th>
                         <th className="p-3 w-40">Mã bệnh án</th>
                         <th className="p-3">Họ và tên</th>
+                        <th className="p-3 w-24 text-center">Giới tính</th>
                         <th className="p-3 w-28 text-center">Năm sinh</th>
                         <th className="p-3 w-28 text-center">Số giường</th>
                         <th className="p-3 w-28 text-center">Mức BHYT</th>
@@ -1404,6 +1473,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                           <td className="p-3 text-center text-xs font-mono text-slate-400">{idx + 1}</td>
                           <td className="p-3 font-mono text-xs font-bold text-slate-700">{m.code}</td>
                           <td className="p-3 font-bold text-slate-800 uppercase text-xs">{m.name}</td>
+                          <td className="p-3 text-center text-xs font-bold text-slate-700">{m.gender}</td>
                           <td className="p-3 text-center text-xs font-mono text-slate-600">{m.yob}</td>
                           <td className="p-3 text-center text-xs font-bold text-indigo-700">{m.bedNumber || '-'}</td>
                           <td className="p-3 text-center text-xs font-bold text-slate-700">{m.insuranceLevel}</td>

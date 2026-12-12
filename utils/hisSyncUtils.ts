@@ -35,6 +35,7 @@ export interface HisIncomingPatient {
 export type HisSyncFieldKey =
   | 'code'
   | 'name'
+  | 'gender'
   | 'yob'
   | 'bedNumber'
   | 'admissionDate'
@@ -44,6 +45,7 @@ export type HisSyncFieldKey =
 export const HIS_SYNC_FIELD_OPTIONS: { key: HisSyncFieldKey; label: string }[] = [
   { key: 'code', label: 'Mã bệnh án' },
   { key: 'name', label: 'Họ tên' },
+  { key: 'gender', label: 'Giới tính' },
   { key: 'yob', label: 'Năm sinh' },
   { key: 'bedNumber', label: 'Số giường' },
   { key: 'admissionDate', label: 'Ngày vào' },
@@ -68,6 +70,7 @@ export interface HisMismatchItem {
   // Editable target values (initially populated from HIS, or existing when HIS omitted)
   code: string;
   name: string;
+  gender: 'Nam' | 'Nữ';
   yob: string;
   bedNumber: string;
   admissionDate: string; // dd/mm/yyyy
@@ -99,6 +102,7 @@ export interface HisMatchedItem {
   patient: Patient;
   code: string;
   name: string;
+  gender: 'Nam' | 'Nữ';
   bedNumber: string;
   yob: string;
   insuranceLevel: InsuranceLevel;
@@ -148,6 +152,151 @@ export const normalizeHisBedType = (raw: string | null | undefined): BedType | '
   if (bt.includes('nội') || bt.includes('noi')) return 'Nội trú';
   return '';
 };
+
+export const normalizeHisGender = (raw: string | number | null | undefined): 'Nam' | 'Nữ' | '' => {
+  if (raw === null || raw === undefined) return '';
+  const norm = normalizeViText(String(raw));
+  if (!norm) return '';
+  if (norm === 'nu' || norm === 'f' || norm === 'female' || norm === 'gai' || norm === 'nu gioi') {
+    return 'Nữ';
+  }
+  if (norm === 'nam' || norm === 'm' || norm === 'male' || norm === 'trai' || norm === 'nam gioi') {
+    return 'Nam';
+  }
+  return '';
+};
+
+export interface HisSyncContextValidationResult {
+  ok: boolean;
+  reason?: 'NO_ACTIVE_DEPT' | 'MISSING_DEPT' | 'DEPT_MISMATCH' | 'MISSING_DATE' | 'DATE_MISMATCH';
+  error?: string;
+  expectedDeptId: string;
+  expectedDeptName: string;
+  expectedDateIso: string;
+  expectedDateDisplay: string;
+  receivedDeptLabel: string;
+  receivedDateDisplay: string;
+}
+
+const normalizeDeptLabelForCompare = (name: string | null | undefined): string => {
+  return normalizeViText(name || '')
+    .replace(/^khoa\s+/, '')
+    .trim();
+};
+
+export function validateHisSyncContext(
+  payload: any,
+  expectedDept: Department | null | undefined,
+  expectedActiveDate?: string
+): HisSyncContextValidationResult {
+  const expectedDateIso = expectedActiveDate || getLocalDateString(new Date().toISOString());
+  const expectedDateDisplay = formatPatientDateDdMmYyyy(expectedDateIso);
+  const expectedDeptId = expectedDept?.id || '';
+  const expectedDeptName = expectedDept?.name || '';
+
+  const rawDeptId = String(payload?.hisDeptId ?? payload?.workingDeptId ?? payload?.deptId ?? '').trim();
+  const rawDeptName = String(
+    payload?.hisDeptName ?? payload?.workingDeptName ?? payload?.deptName ?? payload?.khoa ?? ''
+  ).trim();
+  const receivedDeptLabel = rawDeptName || rawDeptId;
+
+  const rawDate = String(
+    payload?.hisWorkingDate ??
+      payload?.workingDate ??
+      payload?.hisDate ??
+      payload?.activeDate ??
+      payload?.date ??
+      payload?.executionDate ??
+      payload?.ngayLamViec ??
+      ''
+  ).trim();
+  const receivedDateDisplay = normalizeIncomingDate(rawDate);
+
+  if (!expectedDept) {
+    return {
+      ok: false,
+      reason: 'NO_ACTIVE_DEPT',
+      error: 'Vui lòng chọn Khoa đang làm việc trên MedFlow trước khi đồng bộ danh sách bệnh nhân.',
+      expectedDeptId,
+      expectedDeptName,
+      expectedDateIso,
+      expectedDateDisplay,
+      receivedDeptLabel,
+      receivedDateDisplay,
+    };
+  }
+
+  if (!rawDeptId && !rawDeptName) {
+    return {
+      ok: false,
+      reason: 'MISSING_DEPT',
+      error: `Extension chưa gửi thông tin Khoa đang làm việc (yêu cầu đúng "${expectedDeptName}"). Không thể đồng bộ danh sách bệnh nhân.`,
+      expectedDeptId,
+      expectedDeptName,
+      expectedDateIso,
+      expectedDateDisplay,
+      receivedDeptLabel,
+      receivedDateDisplay,
+    };
+  }
+
+  const deptIdMismatch = Boolean(rawDeptId) && rawDeptId !== expectedDeptId;
+  const normExpectedDept = normalizeDeptLabelForCompare(expectedDeptName);
+  const normReceivedDept = normalizeDeptLabelForCompare(rawDeptName);
+  const deptNameMismatch = Boolean(normReceivedDept) && normReceivedDept !== normExpectedDept;
+
+  if (deptIdMismatch || deptNameMismatch) {
+    return {
+      ok: false,
+      reason: 'DEPT_MISMATCH',
+      error: `Sai khoa làm việc! MedFlow đang mở "${expectedDeptName}", nhưng dữ liệu từ Extension/VNPT-HIS đang ở "${receivedDeptLabel}". Không thể đồng bộ danh sách bệnh nhân.`,
+      expectedDeptId,
+      expectedDeptName,
+      expectedDateIso,
+      expectedDateDisplay,
+      receivedDeptLabel,
+      receivedDateDisplay,
+    };
+  }
+
+  if (!receivedDateDisplay) {
+    return {
+      ok: false,
+      reason: 'MISSING_DATE',
+      error: `Extension chưa gửi thông tin Ngày làm việc hiện tại (yêu cầu đúng ngày ${expectedDateDisplay}). Không thể đồng bộ danh sách bệnh nhân.`,
+      expectedDeptId,
+      expectedDeptName,
+      expectedDateIso,
+      expectedDateDisplay,
+      receivedDeptLabel,
+      receivedDateDisplay,
+    };
+  }
+
+  if (receivedDateDisplay !== expectedDateDisplay) {
+    return {
+      ok: false,
+      reason: 'DATE_MISMATCH',
+      error: `Sai ngày làm việc! MedFlow đang làm việc ở ngày ${expectedDateDisplay}, nhưng Extension/VNPT-HIS đang ở ngày ${receivedDateDisplay}. Không thể đồng bộ danh sách bệnh nhân.`,
+      expectedDeptId,
+      expectedDeptName,
+      expectedDateIso,
+      expectedDateDisplay,
+      receivedDeptLabel,
+      receivedDateDisplay,
+    };
+  }
+
+  return {
+    ok: true,
+    expectedDeptId,
+    expectedDeptName,
+    expectedDateIso,
+    expectedDateDisplay,
+    receivedDeptLabel,
+    receivedDateDisplay,
+  };
+}
 
 export const extractYob = (yobRaw?: string | number, dobRaw?: string): string => {
   if (yobRaw !== undefined && yobRaw !== null && String(yobRaw).trim()) {
@@ -338,6 +487,7 @@ export function compareHisPatientsWithMedFlow(
     idx: number;
     hisCode: string;
     hisName: string;
+    hisGender: 'Nam' | 'Nữ' | '';
     hisYob: string;
     hasBedField: boolean;
     hisBed: string;
@@ -375,6 +525,7 @@ export function compareHisPatientsWithMedFlow(
       idx,
       hisCode,
       hisName,
+      hisGender: normalizeHisGender(raw.gender ?? raw.gioiTinh ?? raw.gioi_tinh ?? raw.sex ?? raw.phai),
       hisYob: extractYob(raw.yob ?? raw.namSinh ?? raw.ns, raw.dob),
       hasBedField,
       hisBed: effectiveBed,
@@ -463,12 +614,13 @@ export function compareHisPatientsWithMedFlow(
   }
 
   for (const item of parsedRows) {
-    const { raw, idx, hisCode, hisName, hisYob, hasBedField, hisBed, hisDate, hisTime, hisIns, hisNote, existing, matchedBy } = item;
+    const { raw, idx, hisCode, hisName, hisGender, hisYob, hasBedField, hisBed, hisDate, hisTime, hisIns, hisNote, existing, matchedBy } = item;
 
     if (existing) {
 
       const mfCode = (existing.code || '').trim();
       const mfName = (existing.name || '').trim().replace(/\s+/g, ' ');
+      const mfGender: 'Nam' | 'Nữ' = existing.gender === 'Nữ' ? 'Nữ' : 'Nam';
       const mfYob = extractYob(undefined, existing.dob);
       const mfBed = normalizeHisBed(existing.bedNumber);
       const mfDate = formatPatientDateDdMmYyyy(existing.admissionDate);
@@ -492,6 +644,15 @@ export function compareHisPatientsWithMedFlow(
           label: 'Họ tên',
           oldValue: mfName || '(Trống)',
           newValue: hisName
+        });
+      }
+
+      if (hisGender && hisGender !== mfGender) {
+        diffs.push({
+          field: 'gender',
+          label: 'Giới tính',
+          oldValue: mfGender,
+          newValue: hisGender
         });
       }
 
@@ -540,7 +701,7 @@ export function compareHisPatientsWithMedFlow(
         });
       }
 
-      // NOTE: Gender, roomNumber, and bedType are intentionally NOT checked/compared per user requirement.
+      // NOTE: roomNumber and bedType are intentionally NOT checked/compared.
 
       const isDischargedOnDate = dischargedOnDateIds.has(existing.id);
       const dischargeDateDisplay = existing.dischargeDate
@@ -557,6 +718,7 @@ export function compareHisPatientsWithMedFlow(
           dischargeDateDisplay,
           code: hisCode || mfCode,
           name: hisName ? (normalizeText(hisName) !== normalizeText(mfName) ? hisName : existing.name) : existing.name,
+          gender: (hisGender || mfGender) as 'Nam' | 'Nữ',
           yob: hisYob || mfYob,
           bedNumber: hasBedField ? hisBed : mfBed,
           admissionDate: hisDate || mfDate || todayDdMmYyyy,
@@ -570,6 +732,7 @@ export function compareHisPatientsWithMedFlow(
           patient: existing,
           code: existing.code,
           name: existing.name,
+          gender: mfGender,
           bedNumber: existing.bedNumber,
           yob: mfYob,
           insuranceLevel: mfIns,
@@ -578,8 +741,8 @@ export function compareHisPatientsWithMedFlow(
         });
       }
     } else {
-      const genderGuess: 'Nam' | 'Nữ' =
-        raw.gender && normalizeText(raw.gender) === 'nữ' ? 'Nữ' : 'Nam';
+      const genderGuess: 'Nam' | 'Nữ' = hisGender || 'Nam';
+      const bedTypeGuess: BedType = normalizeHisBedType((raw as any).bedType ?? (raw as any).loaiGiuong) || 'Nội trú';
 
       newPatients.push({
         syncId: `new_${idx}_${hisCode || hisName}`,
@@ -588,7 +751,7 @@ export function compareHisPatientsWithMedFlow(
         gender: genderGuess,
         yob: hisYob || '1960',
         bedNumber: hisBed,
-        bedType: 'Nội trú',
+        bedType: bedTypeGuess,
         admissionDate: hisDate || todayDdMmYyyy,
         admissionTime: hisTime || '08:00',
         insuranceLevel: (hisIns || '100%') as InsuranceLevel,
@@ -625,7 +788,7 @@ export function parseHisTextInput(rawText: string): HisIncomingPatient[] {
       name: String(item.name ?? item.hoTen ?? item.tenBenhNhan ?? '').trim(),
       yob: item.yob ?? item.namSinh ?? item.ns ?? '',
       dob: item.dob ?? '',
-      gender: item.gender ?? item.gioiTinh ?? '',
+      gender: item.gender ?? item.gioiTinh ?? item.gioi_tinh ?? item.sex ?? item.phai ?? '',
       bedNumber: item.bedNumber ?? item.giuong ?? item.soGiuong ?? '',
       roomNumber: item.roomNumber ?? item.buong ?? item.phong ?? item.soPhong ?? '',
       bedType: item.bedType ?? item.loaiGiuong ?? '',
