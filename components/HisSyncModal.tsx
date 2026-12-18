@@ -17,7 +17,7 @@ import {
   normalizeText
 } from '../utils/hisSyncUtils';
 import {
-  RefreshCw, X, AlertTriangle, CheckCircle2, UserPlus, Info, ArrowRight, Users, Code2, Copy, Check
+  RefreshCw, X, AlertTriangle, CheckCircle2, UserPlus, Info, ArrowRight, Users, Code2, Copy, Check, Lock
 } from 'lucide-react';
 
 export interface HisBridgeStatus {
@@ -1197,7 +1197,7 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                     <UserPlus size={16} className="text-sky-600 shrink-0" />
                     {pendingNewCount > 0 ? (
                       <span>
-                        Phát hiện <strong>{pendingNewCount}</strong> bệnh nhân mới trên VNPT-HIS chưa có trong MedFlow. Bạn có muốn đồng bộ thêm vào khoa không? <em className="text-sky-700">(Đã tự lấy Giới tính từ HIS nếu có · Vui lòng chọn Loại giường phù hợp)</em>
+                        Phát hiện <strong>{pendingNewCount}</strong> bệnh nhân mới trên VNPT-HIS chưa có trong MedFlow. Bạn có muốn đồng bộ thêm vào khoa không? <em className="text-sky-700">(Giới tính được lấy trực tiếp từ Extension &amp; đã khóa · Vui lòng chọn Loại giường phù hợp)</em>
                       </span>
                     ) : (
                       <span className="text-emerald-700 font-bold">Đã thêm xong tất cả bệnh nhân mới!</span>
@@ -1256,7 +1256,12 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                           <th className="p-3 w-[48px] text-center">STT</th>
                           <th className="p-3 w-[145px]">Mã bệnh án <span className="text-rose-500">*</span></th>
                           <th className="p-3 w-[210px]">Họ tên bệnh nhân</th>
-                          <th className="p-3 w-[105px]">Giới tính</th>
+                          <th className="p-3 w-[105px] text-center">
+                            <span className="inline-flex items-center justify-center gap-1">
+                              <span>Giới tính</span>
+                              <Lock size={11} className="text-slate-400" />
+                            </span>
+                          </th>
                           <th className="p-3 w-[95px] text-center">Năm sinh</th>
                           <th className="p-3 w-[95px] text-center">Số giường</th>
                           <th className="p-3 w-[155px]">Loại giường <span className="text-amber-500 text-[9px]">(Tự điền)</span></th>
@@ -1309,16 +1314,13 @@ export const HisSyncModal: React.FC<HisSyncModalProps> = ({
                               />
                             </td>
                             <td className="p-2.5">
-                              <select
-                                disabled={item.added}
-                                value={item.gender}
-                                onChange={e => updateNewField(item.syncId, 'gender', e.target.value as 'Nam' | 'Nữ')}
-                                className="w-full text-xs p-2 border border-amber-300 bg-amber-50/40 rounded-xl font-bold text-slate-800 outline-none"
-                                title="Vui lòng tự kiểm tra và chọn giới tính phù hợp"
+                              <div
+                                className="w-full text-xs p-2 border border-slate-200 bg-slate-100 rounded-xl font-bold text-slate-700 flex items-center justify-center gap-1.5 select-none cursor-not-allowed"
+                                title="Trường giới tính đã được khóa — tự động nhận từ dữ liệu Extension gửi về"
                               >
-                                <option value="Nam">Nam</option>
-                                <option value="Nữ">Nữ</option>
-                              </select>
+                                <Lock size={11} className="text-slate-400 shrink-0" />
+                                <span>{item.gender}</span>
+                              </div>
                             </td>
                             <td className="p-2.5">
                               <input
