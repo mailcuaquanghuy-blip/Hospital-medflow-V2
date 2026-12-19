@@ -20,6 +20,14 @@ const SUPABASE_KEY =
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
 const EXT_KEY_DOC_ID = 'sys_ext_api_config';
+const EXT_WRITE_KEY_PREFIX = 'sys_ext_write_key_';
+const VALID_APPOINTMENT_STATUSES = ['PENDING', 'IN_PROGRESS', 'COMPLETED', 'CONFLICT'] as const;
+const LEGACY_STATUS_MAP: Record<string, (typeof VALID_APPOINTMENT_STATUSES)[number]> = {
+  Scheduled: 'PENDING',
+  InProgress: 'IN_PROGRESS',
+  Completed: 'COMPLETED',
+  Conflict: 'CONFLICT',
+};
 
 type ProcedureCategory = 'Lâm sàng' | 'Cận lâm sàng' | 'Hành chính' | 'Khác';
 
@@ -83,6 +91,39 @@ interface StoredExtensionKeyConfig {
   createdAt: string;
   createdBy: string;
   updatedAt: string;
+}
+
+interface StoredScopedWriteKeyConfig {
+  id: string;
+  scope: string; // 'admin' | deptId
+  scopeType: 'admin' | 'department';
+  deptId: string | null;
+  keyId: string;
+  keyPrefix: string;
+  keyHash: string;
+  salt: string;
+  sealedKey: string;
+  locked: boolean;
+  version: number;
+  createdAt: string;
+  createdBy: string;
+  updatedAt: string;
+  updatedBy: string;
+  rotatedAt?: string | null;
+  rotatedBy?: string | null;
+  lockedAt?: string | null;
+  lockedBy?: string | null;
+}
+
+interface AuthContext {
+  ok: boolean;
+  status: number;
+  error?: string;
+  keyType?: 'readonly' | 'write_department' | 'write_admin';
+  canWrite?: boolean;
+  scope?: string;
+  deptId?: string | null;
+  keyPrefix?: string;
 }
 
 // ============================================================================
@@ -217,6 +258,35 @@ function formatIsoToDdMmYyyy(isoDate: string): string {
 function getFirstName(fullName: string): string {
   const parts = (fullName || '').trim().split(/\s+/);
   return parts.length > 0 ? parts[parts.length - 1] : '';
+}
+
+function isValidHHmm(value: string): boolean {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+}
+
+function isValidWriteScope(scope: string): boolean {
+  if (scope === 'admin') return true;
+  return DEPARTMENTS.some(d => d.id === scope);
+}
+
+function getWriteKeyDocId(scope: string): string {
+  return `${EXT_WRITE_KEY_PREFIX}${scope}`;
+}
+
+function parseWriteKeyScope(rawKey: string): string | null {
+  const match = rawKey.match(/^mf_rw_(admin|dept_[a-z0-9]+)_[0-9a-f]{32,64}$/);
+  if (!match) return null;
+  const candidateScope = match[1];
+  return isValidWriteScope(candidateScope) ? candidateScope : null;
+}
+
+function generateWriteApiKey(scope: string): string {
+  const bytes = scope === 'admin' ? 24 : 20;
+  return `mf_rw_${scope}_${crypto.randomBytes(bytes).toString('hex')}`;
+}
+
+function formatWriteKeyPrefix(rawKey: string): string {
+  return `${rawKey.slice(0, 18)}...`;
 }
 
 function sanitizeSafeIdentifier(raw: unknown, maxLen = 64): string | null {
@@ -591,9 +661,107 @@ function extractApiKeyFromRequest(req: IncomingMessage): string {
   return '';
 }
 
-async function authenticateExtensionApiKey(
-  req: IncomingMessage
-): Promise<{ ok: boolean; status: number; error?: string }> {
+async function getStoredWriteKeyConfig(scope: string): Promise<StoredScopedWriteKeyConfig | null> {
+  if (!isValidWriteScope(scope)) return null;
+  const { data, error } = await supabase
+    .from('templates')
+    .select('id, data')
+    .eq('id', getWriteKeyDocId(scope))
+    .maybeSingle();
+
+  if (error || !data || !data.data || typeof data.data !== 'object') {
+    return null;
+  }
+
+  const cfg = { ...(data.data as any), id: data.id } as StoredScopedWriteKeyConfig;
+  if (!cfg.keyHash || !cfg.salt || !cfg.scope) {
+    return null;
+  }
+  return cfg;
+}
+
+async function listAllStoredWriteKeyConfigs(): Promise<Map<string, StoredScopedWriteKeyConfig>> {
+  const map = new Map<string, StoredScopedWriteKeyConfig>();
+  const { data, error } = await supabase
+    .from('templates')
+    .select('id, data')
+    .like('id', `${EXT_WRITE_KEY_PREFIX}%`);
+
+  if (error || !Array.isArray(data)) {
+    return map;
+  }
+
+  for (const row of data) {
+    if (!row?.data || typeof row.data !== 'object') continue;
+    const cfg = { ...(row.data as any), id: row.id } as StoredScopedWriteKeyConfig;
+    if (cfg.scope && isValidWriteScope(cfg.scope) && cfg.keyHash && cfg.salt) {
+      map.set(cfg.scope, cfg);
+    }
+  }
+  return map;
+}
+
+function serializeWriteKeyForAdmin(scope: string, cfg: StoredScopedWriteKeyConfig | null, includeSecret = true) {
+  const isAdminScope = scope === 'admin';
+  const dept = isAdminScope ? null : DEPARTMENTS.find(d => d.id === scope) || null;
+  if (!cfg) {
+    return {
+      scope,
+      scopeType: isAdminScope ? 'admin' : 'department',
+      deptId: isAdminScope ? null : scope,
+      label: isAdminScope ? 'Quản trị (Tất cả các khoa)' : dept?.name || scope,
+      deptType: dept?.type || null,
+      exists: false,
+      locked: false,
+      version: 0,
+      keyPrefix: null,
+      apiKey: null,
+      createdAt: null,
+      createdBy: null,
+      updatedAt: null,
+      updatedBy: null,
+      rotatedAt: null,
+      rotatedBy: null,
+      lockedAt: null,
+      lockedBy: null,
+    };
+  }
+
+  return {
+    scope: cfg.scope,
+    scopeType: cfg.scopeType,
+    deptId: cfg.deptId,
+    label: isAdminScope ? 'Quản trị (Tất cả các khoa)' : dept?.name || scope,
+    deptType: dept?.type || null,
+    exists: true,
+    locked: Boolean(cfg.locked),
+    version: cfg.version || 1,
+    keyPrefix: cfg.keyPrefix,
+    apiKey: includeSecret ? unsealApiKey(cfg.sealedKey) : null,
+    createdAt: cfg.createdAt || null,
+    createdBy: cfg.createdBy || null,
+    updatedAt: cfg.updatedAt || null,
+    updatedBy: cfg.updatedBy || null,
+    rotatedAt: cfg.rotatedAt || null,
+    rotatedBy: cfg.rotatedBy || null,
+    lockedAt: cfg.lockedAt || null,
+    lockedBy: cfg.lockedBy || null,
+  };
+}
+
+function buildAuthScopePayload(auth: AuthContext) {
+  const dept = auth.deptId ? DEPARTMENTS.find(d => d.id === auth.deptId) : null;
+  return {
+    keyType: auth.keyType || 'readonly',
+    canWrite: Boolean(auth.canWrite),
+    scope: auth.scope || 'readonly_all',
+    deptId: auth.deptId || null,
+    deptName: dept ? dept.name : auth.canWrite ? 'Tất cả các khoa' : 'Tất cả các khoa (Chỉ đọc)',
+    permissions: auth.canWrite ? ['read', 'write'] : ['read'],
+  };
+}
+
+async function authenticateExtensionApiKey(req: IncomingMessage): Promise<AuthContext> {
   const suppliedKey = extractApiKeyFromRequest(req);
   if (!suppliedKey) {
     return {
@@ -603,12 +771,57 @@ async function authenticateExtensionApiKey(
     };
   }
 
+  // 1) Check Scoped Write API Keys (per-department or admin-all-departments)
+  if (suppliedKey.startsWith('mf_rw_')) {
+    const scope = parseWriteKeyScope(suppliedKey);
+    if (!scope) {
+      return { ok: false, status: 401, error: 'API chỉnh sửa không đúng định dạng hoặc không hợp lệ.' };
+    }
+    try {
+      const writeCfg = await getStoredWriteKeyConfig(scope);
+      if (!writeCfg) {
+        return { ok: false, status: 401, error: 'API chỉnh sửa không tồn tại hoặc đã bị thay đổi.' };
+      }
+      const candidateHash = hashApiKeyWithSalt(suppliedKey, writeCfg.salt);
+      if (!timingSafeStringEqual(candidateHash, writeCfg.keyHash)) {
+        return { ok: false, status: 401, error: 'API chỉnh sửa không hợp lệ (có thể đã được làm mới khóa mới).' };
+      }
+      if (writeCfg.locked) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'API chỉnh sửa này hiện đang bị Quản trị viên tạm khóa.',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        keyType: scope === 'admin' ? 'write_admin' : 'write_department',
+        canWrite: true,
+        scope,
+        deptId: scope === 'admin' ? null : scope,
+        keyPrefix: writeCfg.keyPrefix,
+      };
+    } catch {
+      return { ok: false, status: 500, error: 'Không thể xác thực API chỉnh sửa lúc này.' };
+    }
+  }
+
+  // 2) Fallback: Fixed Read-Only Key (existing behavior, 100% unchanged)
   const envKey = (procEnv.MEDFLOW_EXTENSION_API_KEY || '').trim();
   if (envKey) {
     if (!timingSafeStringEqual(suppliedKey, envKey)) {
       return { ok: false, status: 401, error: 'API Key không hợp lệ.' };
     }
-    return { ok: true, status: 200 };
+    return {
+      ok: true,
+      status: 200,
+      keyType: 'readonly',
+      canWrite: false,
+      scope: 'readonly_all',
+      deptId: null,
+      keyPrefix: `${envKey.slice(0, 8)}...`,
+    };
   }
 
   try {
@@ -618,7 +831,7 @@ async function authenticateExtensionApiKey(
         ok: false,
         status: 503,
         error:
-          'Chưa cấu hình API Key trên hệ thống. Quản trị viên cần tạo API Key trong MedFlow hoặc thiết lập MEDFLOW_EXTENSION_API_KEY.',
+          'Chưa cấu hình API Key trên hệ thống. Quản trị viên cần mở API Extension trong MedFlow hoặc thiết lập MEDFLOW_EXTENSION_API_KEY.',
       };
     }
 
@@ -627,10 +840,473 @@ async function authenticateExtensionApiKey(
       return { ok: false, status: 401, error: 'API Key không hợp lệ.' };
     }
 
-    return { ok: true, status: 200 };
+    return {
+      ok: true,
+      status: 200,
+      keyType: 'readonly',
+      canWrite: false,
+      scope: 'readonly_all',
+      deptId: null,
+      keyPrefix: storedCfg.keyPrefix,
+    };
   } catch {
     return { ok: false, status: 500, error: 'Không thể xác thực API Key lúc này.' };
   }
+}
+
+function checkWritePermissionForDepartment(
+  auth: AuthContext,
+  targetDeptId: string
+): { ok: boolean; status: number; error?: string } {
+  if (!auth.canWrite) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'API Key chỉ đọc không có quyền tạo, chỉnh sửa hoặc xóa thủ thuật. Vui lòng dùng API chỉnh sửa.',
+    };
+  }
+  if (!DEPARTMENTS.some(d => d.id === targetDeptId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Mã khoa "${targetDeptId}" không hợp lệ.`,
+    };
+  }
+  if (auth.deptId && targetDeptId !== auth.deptId) {
+    const allowedName = DEPARTMENTS.find(d => d.id === auth.deptId)?.name || auth.deptId;
+    const requestedName = DEPARTMENTS.find(d => d.id === targetDeptId)?.name || targetDeptId;
+    return {
+      ok: false,
+      status: 403,
+      error: `API này chỉ được phép chỉnh sửa thủ thuật của ${allowedName}, không được phép thao tác trên ${requestedName}.`,
+    };
+  }
+  return { ok: true, status: 200 };
+}
+
+function sanitizeOptionalNumber(raw: unknown): { ok: boolean; value?: number | null } {
+  if (raw === undefined) return { ok: true };
+  if (raw === null || raw === '') return { ok: true, value: null };
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n) || n < -1440 || n > 1440) {
+    return { ok: false };
+  }
+  return { ok: true, value: Math.round(n) };
+}
+
+function sanitizeOptionalStringId(raw: unknown, maxLen = 80): { ok: boolean; value?: string | null } {
+  if (raw === undefined) return { ok: true };
+  if (raw === null || raw === '') return { ok: true, value: null };
+  if (typeof raw !== 'string') return { ok: false };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (trimmed.length > maxLen || !/^[a-zA-Z0-9_.\-/: ]+$/.test(trimmed)) {
+    return { ok: false };
+  }
+  return { ok: true, value: trimmed };
+}
+
+async function fetchAppointmentById(id: string): Promise<any | null> {
+  const { data, error } = await supabase
+    .from('appointments')
+    .select('id, data')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (error || !data || !data.data || typeof data.data !== 'object') {
+    return null;
+  }
+  return { ...(data.data as any), id: data.id };
+}
+
+async function verifyEntityExists(table: 'patients' | 'staff' | 'procedures', id: string): Promise<boolean> {
+  if (table === 'procedures' && FALLBACK_PROCEDURES.some(p => p.id === id)) {
+    return true;
+  }
+  const { data, error } = await supabase
+    .from(table)
+    .select('id')
+    .eq('id', id)
+    .maybeSingle();
+  return !error && Boolean(data?.id);
+}
+
+interface ValidatedAppointmentOpResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  action: 'create' | 'update' | 'delete' | 'restore';
+  id?: string;
+  appointment?: any;
+  raw?: any;
+  current?: any;
+}
+
+async function executeAppointmentWriteOp(params: {
+  action: 'create' | 'update' | 'delete' | 'restore';
+  id?: string;
+  payload?: Record<string, any>;
+  expectedUpdatedAt?: string;
+  auth: AuthContext;
+  lookups?: {
+    patientMap: Map<string, any>;
+    staffMap: Map<string, any>;
+    procMap: Map<string, any>;
+    deptMap: Map<string, DepartmentItem>;
+  };
+}): Promise<ValidatedAppointmentOpResult> {
+  const { action, payload = {}, expectedUpdatedAt, auth } = params;
+  if (!auth.canWrite) {
+    return {
+      ok: false,
+      status: 403,
+      action,
+      error: 'API Key chỉ đọc không có quyền chỉnh sửa thủ thuật.',
+    };
+  }
+
+  const getMaps = async () => {
+    if (params.lookups) return params.lookups;
+    const { patients, staff, procedures } = await getLookupData();
+    return {
+      patientMap: new Map<string, any>(patients.map(p => [p.id, p])),
+      staffMap: new Map<string, any>(staff.map(s => [s.id, s])),
+      procMap: new Map<string, any>(procedures.map(p => [p.id, p])),
+      deptMap: new Map<string, DepartmentItem>(DEPARTMENTS.map(d => [d.id, d])),
+    };
+  };
+
+  const nowIso = new Date().toISOString();
+
+  if (action === 'create') {
+    const rawDeptId = typeof payload.deptId === 'string' && payload.deptId.trim()
+      ? payload.deptId.trim()
+      : (auth.deptId || '');
+    if (!rawDeptId) {
+      return { ok: false, status: 400, action, error: 'Thiếu trường deptId (khoa sở hữu thủ thuật).' };
+    }
+    const perm = checkWritePermissionForDepartment(auth, rawDeptId);
+    if (!perm.ok) return { ok: false, status: perm.status, action, error: perm.error };
+
+    const patientIdCheck = sanitizeOptionalStringId(payload.patientId, 80);
+    const procedureIdCheck = sanitizeOptionalStringId(payload.procedureId, 80);
+    const staffIdCheck = sanitizeOptionalStringId(payload.staffId, 80);
+    if (!patientIdCheck.ok || !patientIdCheck.value || !procedureIdCheck.ok || !procedureIdCheck.value || !staffIdCheck.ok || !staffIdCheck.value) {
+      return { ok: false, status: 400, action, error: 'Thiếu hoặc sai định dạng patientId, procedureId hoặc staffId.' };
+    }
+
+    const dateStr = typeof payload.date === 'string' ? payload.date.trim() : '';
+    const startTimeStr = typeof payload.startTime === 'string' ? payload.startTime.trim() : '';
+    const endTimeStr = typeof payload.endTime === 'string' ? payload.endTime.trim() : '';
+    if (!isValidIsoDate(dateStr)) {
+      return { ok: false, status: 400, action, error: 'Trường date phải đúng định dạng YYYY-MM-DD.' };
+    }
+    if (!isValidHHmm(startTimeStr) || !isValidHHmm(endTimeStr)) {
+      return { ok: false, status: 400, action, error: 'startTime và endTime phải đúng định dạng HH:mm.' };
+    }
+    if (timeStringToMinutes(endTimeStr) < timeStringToMinutes(startTimeStr)) {
+      return { ok: false, status: 400, action, error: 'endTime không được nhỏ hơn startTime.' };
+    }
+
+    const assistant1Check = sanitizeOptionalStringId(payload.assistant1Id, 80);
+    const assistant2Check = sanitizeOptionalStringId(payload.assistant2Id, 80);
+    const machineCheck = sanitizeOptionalStringId(payload.assignedMachineId, 64);
+    const shiftCheck = sanitizeOptionalStringId(payload.machineShiftId, 80);
+    const durationOptCheck = sanitizeOptionalStringId(payload.selectedDurationOptionId, 80);
+    const templateIdCheck = sanitizeOptionalStringId(payload.templateId, 80);
+    if (!assistant1Check.ok || !assistant2Check.ok || !machineCheck.ok || !shiftCheck.ok || !durationOptCheck.ok || !templateIdCheck.ok) {
+      return { ok: false, status: 400, action, error: 'Một hoặc nhiều trường mã liên kết chứa ký tự không hợp lệ.' };
+    }
+
+    let statusVal: string = 'PENDING';
+    if (payload.status !== undefined && payload.status !== null && payload.status !== '') {
+      const sRaw = String(payload.status).trim();
+      const mapped = LEGACY_STATUS_MAP[sRaw] || sRaw;
+      if (!(VALID_APPOINTMENT_STATUSES as readonly string[]).includes(mapped)) {
+        return { ok: false, status: 400, action, error: 'Trường status chỉ nhận: PENDING, IN_PROGRESS, COMPLETED, CONFLICT.' };
+      }
+      statusVal = mapped;
+    }
+
+    let notesVal: string | null = null;
+    if (payload.notes !== undefined && payload.notes !== null) {
+      if (typeof payload.notes !== 'string') {
+        return { ok: false, status: 400, action, error: 'Trường notes phải là chuỗi văn bản.' };
+      }
+      notesVal = payload.notes.slice(0, 1000);
+    }
+
+    const [patientExists, procExists, staffExists, asst1Exists, asst2Exists] = await Promise.all([
+      verifyEntityExists('patients', patientIdCheck.value),
+      verifyEntityExists('procedures', procedureIdCheck.value),
+      verifyEntityExists('staff', staffIdCheck.value),
+      assistant1Check.value ? verifyEntityExists('staff', assistant1Check.value) : Promise.resolve(true),
+      assistant2Check.value ? verifyEntityExists('staff', assistant2Check.value) : Promise.resolve(true),
+    ]);
+    if (!patientExists) return { ok: false, status: 400, action, error: `Không tìm thấy bệnh nhân "${patientIdCheck.value}".` };
+    if (!procExists) return { ok: false, status: 400, action, error: `Không tìm thấy thủ thuật "${procedureIdCheck.value}".` };
+    if (!staffExists) return { ok: false, status: 400, action, error: `Không tìm thấy nhân sự chính "${staffIdCheck.value}".` };
+    if (!asst1Exists) return { ok: false, status: 400, action, error: `Không tìm thấy người phụ 1 "${assistant1Check.value}".` };
+    if (!asst2Exists) return { ok: false, status: 400, action, error: `Không tìm thấy người phụ 2 "${assistant2Check.value}".` };
+
+    let newId = `appt_ext_${crypto.randomBytes(6).toString('hex')}`;
+    if (params.id && params.id.trim()) {
+      const safeCustomId = sanitizeSafeIdentifier(params.id.trim(), 80);
+      if (!safeCustomId) {
+        return { ok: false, status: 400, action, error: 'Mã thủ thuật (id) chứa ký tự không hợp lệ.' };
+      }
+      const dup = await fetchAppointmentById(safeCustomId);
+      if (dup) {
+        return { ok: false, status: 409, action, error: `Mã thủ thuật "${safeCustomId}" đã tồn tại.` };
+      }
+      newId = safeCustomId;
+    }
+
+    const record: Record<string, any> = {
+      id: newId,
+      patientId: patientIdCheck.value,
+      staffId: staffIdCheck.value,
+      assistant1Id: assistant1Check.value ?? null,
+      assistant2Id: assistant2Check.value ?? null,
+      procedureId: procedureIdCheck.value,
+      deptId: rawDeptId,
+      date: dateStr,
+      startTime: startTimeStr,
+      endTime: endTimeStr,
+      status: statusVal,
+      notes: notesVal,
+      assignedMachineId: machineCheck.value ?? null,
+      machineShiftId: shiftCheck.value ?? null,
+      isDeleted: false,
+      updatedAt: nowIso,
+    };
+
+    if (templateIdCheck.value) record.templateId = templateIdCheck.value;
+    if (durationOptCheck.value) record.selectedDurationOptionId = durationOptCheck.value;
+    if (typeof payload.allowSameAssistant === 'boolean') record.allowSameAssistant = payload.allowSameAssistant;
+    if (typeof payload.needsAssistant1 === 'boolean') record.needsAssistant1 = payload.needsAssistant1;
+    if (typeof payload.needsAssistant2 === 'boolean') record.needsAssistant2 = payload.needsAssistant2;
+    if (typeof payload.isPriority === 'boolean') record.isPriority = payload.isPriority;
+
+    for (const numField of ['mainBusyStart', 'mainBusyEnd', 'asst1BusyStart', 'asst1BusyEnd', 'asst2BusyStart', 'asst2BusyEnd', 'restMinutes'] as const) {
+      const checked = sanitizeOptionalNumber(payload[numField]);
+      if (!checked.ok) return { ok: false, status: 400, action, error: `Trường ${numField} không hợp lệ.` };
+      if (checked.value !== undefined && checked.value !== null) record[numField] = checked.value;
+    }
+
+    const { error } = await supabase.from('appointments').upsert({ id: newId, data: record });
+    if (error) {
+      return { ok: false, status: 500, action, error: 'Không thể lưu thủ thuật mới vào cơ sở dữ liệu.' };
+    }
+
+    const maps = await getMaps();
+    return {
+      ok: true,
+      status: 201,
+      action,
+      id: newId,
+      appointment: enrichAppointment(record, maps.patientMap, maps.staffMap, maps.procMap, maps.deptMap, rawDeptId),
+      raw: record,
+    };
+  }
+
+  // Actions requiring an existing appointment ID: update, delete, restore
+  const targetId = sanitizeSafeIdentifier(params.id || '', 80);
+  if (!targetId) {
+    return { ok: false, status: 400, action, error: 'Thiếu hoặc sai định dạng mã thủ thuật (appointmentId).' };
+  }
+
+  const existing = await fetchAppointmentById(targetId);
+  if (!existing) {
+    return { ok: false, status: 404, action, error: `Không tìm thấy thủ thuật "${targetId}".` };
+  }
+
+  const existingPerm = checkWritePermissionForDepartment(auth, existing.deptId || '');
+  if (!existingPerm.ok) {
+    return { ok: false, status: existingPerm.status, action, error: existingPerm.error };
+  }
+
+  const expectedTs = typeof expectedUpdatedAt === 'string' && expectedUpdatedAt.trim()
+    ? expectedUpdatedAt.trim()
+    : (typeof payload.expectedUpdatedAt === 'string' ? payload.expectedUpdatedAt.trim() : '');
+  if (expectedTs && existing.updatedAt && existing.updatedAt !== expectedTs) {
+    const maps = await getMaps();
+    return {
+      ok: false,
+      status: 409,
+      action,
+      id: targetId,
+      error: 'Thủ thuật này đã được cập nhật mới hơn trên MedFlow. Vui lòng đồng bộ lại trước khi ghi đè.',
+      current: enrichAppointment(existing, maps.patientMap, maps.staffMap, maps.procMap, maps.deptMap, existing.deptId),
+    };
+  }
+
+  if (action === 'delete' || action === 'restore') {
+    const updatedRecord = {
+      ...existing,
+      id: targetId,
+      isDeleted: action === 'delete',
+      updatedAt: nowIso,
+    };
+    const { error } = await supabase.from('appointments').upsert({ id: targetId, data: updatedRecord });
+    if (error) {
+      return {
+        ok: false,
+        status: 500,
+        action,
+        id: targetId,
+        error: action === 'delete' ? 'Không thể xóa mềm thủ thuật.' : 'Không thể khôi phục thủ thuật.',
+      };
+    }
+    const maps = await getMaps();
+    return {
+      ok: true,
+      status: 200,
+      action,
+      id: targetId,
+      appointment: enrichAppointment(updatedRecord, maps.patientMap, maps.staffMap, maps.procMap, maps.deptMap, updatedRecord.deptId),
+      raw: updatedRecord,
+    };
+  }
+
+  // action === 'update' (strict allowlist field merging)
+  const nextRecord: Record<string, any> = { ...existing, id: targetId };
+
+  if (payload.deptId !== undefined) {
+    const nextDeptId = typeof payload.deptId === 'string' ? payload.deptId.trim() : '';
+    const nextPerm = checkWritePermissionForDepartment(auth, nextDeptId);
+    if (!nextPerm.ok) return { ok: false, status: nextPerm.status, action, id: targetId, error: nextPerm.error };
+    nextRecord.deptId = nextDeptId;
+  }
+
+  if (payload.date !== undefined) {
+    const d = typeof payload.date === 'string' ? payload.date.trim() : '';
+    if (!isValidIsoDate(d)) return { ok: false, status: 400, action, id: targetId, error: 'Trường date phải đúng định dạng YYYY-MM-DD.' };
+    nextRecord.date = d;
+  }
+
+  if (payload.startTime !== undefined) {
+    const st = typeof payload.startTime === 'string' ? payload.startTime.trim() : '';
+    if (!isValidHHmm(st)) return { ok: false, status: 400, action, id: targetId, error: 'Trường startTime phải đúng định dạng HH:mm.' };
+    nextRecord.startTime = st;
+  }
+
+  if (payload.endTime !== undefined) {
+    const et = typeof payload.endTime === 'string' ? payload.endTime.trim() : '';
+    if (!isValidHHmm(et)) return { ok: false, status: 400, action, id: targetId, error: 'Trường endTime phải đúng định dạng HH:mm.' };
+    nextRecord.endTime = et;
+  }
+
+  if (timeStringToMinutes(nextRecord.endTime) < timeStringToMinutes(nextRecord.startTime)) {
+    return { ok: false, status: 400, action, id: targetId, error: 'endTime không được nhỏ hơn startTime.' };
+  }
+
+  if (payload.patientId !== undefined) {
+    const pCheck = sanitizeOptionalStringId(payload.patientId, 80);
+    if (!pCheck.ok || !pCheck.value) return { ok: false, status: 400, action, id: targetId, error: 'patientId không hợp lệ.' };
+    if (pCheck.value !== existing.patientId && !(await verifyEntityExists('patients', pCheck.value))) {
+      return { ok: false, status: 400, action, id: targetId, error: `Không tìm thấy bệnh nhân "${pCheck.value}".` };
+    }
+    nextRecord.patientId = pCheck.value;
+  }
+
+  if (payload.procedureId !== undefined) {
+    const prCheck = sanitizeOptionalStringId(payload.procedureId, 80);
+    if (!prCheck.ok || !prCheck.value) return { ok: false, status: 400, action, id: targetId, error: 'procedureId không hợp lệ.' };
+    if (prCheck.value !== existing.procedureId && !(await verifyEntityExists('procedures', prCheck.value))) {
+      return { ok: false, status: 400, action, id: targetId, error: `Không tìm thấy thủ thuật "${prCheck.value}".` };
+    }
+    nextRecord.procedureId = prCheck.value;
+  }
+
+  if (payload.staffId !== undefined) {
+    const sCheck = sanitizeOptionalStringId(payload.staffId, 80);
+    if (!sCheck.ok || !sCheck.value) return { ok: false, status: 400, action, id: targetId, error: 'staffId không hợp lệ.' };
+    if (sCheck.value !== existing.staffId && !(await verifyEntityExists('staff', sCheck.value))) {
+      return { ok: false, status: 400, action, id: targetId, error: `Không tìm thấy nhân sự chính "${sCheck.value}".` };
+    }
+    nextRecord.staffId = sCheck.value;
+  }
+
+  for (const aField of ['assistant1Id', 'assistant2Id'] as const) {
+    if (payload[aField] !== undefined) {
+      const aCheck = sanitizeOptionalStringId(payload[aField], 80);
+      if (!aCheck.ok) return { ok: false, status: 400, action, id: targetId, error: `Trường ${aField} không hợp lệ.` };
+      if (aCheck.value && aCheck.value !== existing[aField] && !(await verifyEntityExists('staff', aCheck.value))) {
+        return { ok: false, status: 400, action, id: targetId, error: `Không tìm thấy nhân sự "${aCheck.value}".` };
+      }
+      nextRecord[aField] = aCheck.value ?? null;
+    }
+  }
+
+  if (payload.assignedMachineId !== undefined) {
+    const mCheck = sanitizeOptionalStringId(payload.assignedMachineId, 64);
+    if (!mCheck.ok) return { ok: false, status: 400, action, id: targetId, error: 'Trường assignedMachineId không hợp lệ.' };
+    nextRecord.assignedMachineId = mCheck.value ?? null;
+  }
+
+  if (payload.machineShiftId !== undefined) {
+    const shCheck = sanitizeOptionalStringId(payload.machineShiftId, 80);
+    if (!shCheck.ok) return { ok: false, status: 400, action, id: targetId, error: 'Trường machineShiftId không hợp lệ.' };
+    nextRecord.machineShiftId = shCheck.value ?? null;
+  }
+
+  if (payload.selectedDurationOptionId !== undefined) {
+    const doCheck = sanitizeOptionalStringId(payload.selectedDurationOptionId, 80);
+    if (!doCheck.ok) return { ok: false, status: 400, action, id: targetId, error: 'Trường selectedDurationOptionId không hợp lệ.' };
+    nextRecord.selectedDurationOptionId = doCheck.value ?? null;
+  }
+
+  if (payload.status !== undefined) {
+    const sRaw = String(payload.status).trim();
+    const mapped = LEGACY_STATUS_MAP[sRaw] || sRaw;
+    if (!(VALID_APPOINTMENT_STATUSES as readonly string[]).includes(mapped)) {
+      return { ok: false, status: 400, action, id: targetId, error: 'Trường status chỉ nhận: PENDING, IN_PROGRESS, COMPLETED, CONFLICT.' };
+    }
+    nextRecord.status = mapped;
+  }
+
+  if (payload.notes !== undefined) {
+    if (payload.notes === null) {
+      nextRecord.notes = null;
+    } else if (typeof payload.notes === 'string') {
+      nextRecord.notes = payload.notes.slice(0, 1000);
+    } else {
+      return { ok: false, status: 400, action, id: targetId, error: 'Trường notes phải là chuỗi văn bản.' };
+    }
+  }
+
+  for (const boolField of ['allowSameAssistant', 'needsAssistant1', 'needsAssistant2', 'isPriority', 'isDeleted'] as const) {
+    if (payload[boolField] !== undefined) {
+      if (typeof payload[boolField] !== 'boolean') {
+        return { ok: false, status: 400, action, id: targetId, error: `Trường ${boolField} phải là boolean.` };
+      }
+      nextRecord[boolField] = payload[boolField];
+    }
+  }
+
+  for (const numField of ['mainBusyStart', 'mainBusyEnd', 'asst1BusyStart', 'asst1BusyEnd', 'asst2BusyStart', 'asst2BusyEnd', 'restMinutes'] as const) {
+    const checked = sanitizeOptionalNumber(payload[numField]);
+    if (!checked.ok) return { ok: false, status: 400, action, id: targetId, error: `Trường ${numField} không hợp lệ.` };
+    if (checked.value !== undefined) nextRecord[numField] = checked.value;
+  }
+
+  nextRecord.updatedAt = nowIso;
+
+  const { error } = await supabase.from('appointments').upsert({ id: targetId, data: nextRecord });
+  if (error) {
+    return { ok: false, status: 500, action, id: targetId, error: 'Không thể cập nhật thủ thuật vào cơ sở dữ liệu.' };
+  }
+
+  const maps = await getMaps();
+  return {
+    ok: true,
+    status: 200,
+    action,
+    id: targetId,
+    appointment: enrichAppointment(nextRecord, maps.patientMap, maps.staffMap, maps.procMap, maps.deptMap, nextRecord.deptId),
+    raw: nextRecord,
+  };
 }
 
 // ============================================================================
@@ -911,7 +1587,7 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
       if (isAllowedExtensionOrigin(origin, getEffectiveHosts(req))) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key');
       } else if (req.method === 'OPTIONS') {
         return sendJson(res, 403, { ok: false, error: 'Origin không được phép truy cập.' });
@@ -1047,12 +1723,183 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
     if (method === 'POST' && (routePath === '/admin/key/rotate' || routePath === '/admin/key/revoke')) {
       return sendJson(res, 403, {
         ok: false,
-        error: 'API Key đã được cố định vĩnh viễn thành 1 khóa duy nhất và không thể thay đổi hay thu hồi.',
+        error: 'API Key chỉ đọc đã được cố định vĩnh viễn thành 1 khóa duy nhất và không thể thay đổi hay thu hồi.',
       });
     }
 
     // ---------------------------------------------------------
-    // 2. Authenticated Read-Only Extension Endpoints
+    // 1b. Admin Scoped Write API Key Management Routes
+    // ---------------------------------------------------------
+    if (
+      method === 'POST' &&
+      (routePath === '/admin/write-keys/list' ||
+        routePath === '/admin/write-keys/create' ||
+        routePath === '/admin/write-keys/rotate' ||
+        routePath === '/admin/write-keys/lock')
+    ) {
+      if (!isSameOriginAdminRequest(req)) {
+        return sendJson(res, 403, { ok: false, error: 'Chỉ cho phép truy cập từ trang quản trị MedFlow.' });
+      }
+
+      let body: Record<string, any>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err: any) {
+        if (err?.message === 'PAYLOAD_TOO_LARGE') {
+          return sendJson(res, 413, { ok: false, error: 'Dữ liệu gửi lên vượt quá kích thước cho phép.' });
+        }
+        return sendJson(res, 400, { ok: false, error: 'Dữ liệu JSON gửi lên không hợp lệ.' });
+      }
+
+      const username = typeof body?.username === 'string' ? body.username : '';
+      const authDigest = typeof body?.authDigest === 'string' ? body.authDigest : '';
+
+      try {
+        const authResult = await verifyAdminSessionDigest(username, authDigest);
+        if (!authResult.ok || !authResult.user) {
+          return sendJson(res, authResult.status, { ok: false, error: authResult.error });
+        }
+
+        if (routePath === '/admin/write-keys/list') {
+          const allMap = await listAllStoredWriteKeyConfigs();
+          const scopes = ['admin', ...DEPARTMENTS.map(d => d.id)];
+          const keys = scopes.map(s => serializeWriteKeyForAdmin(s, allMap.get(s) || null, true));
+          return sendJson(res, 200, { ok: true, keys });
+        }
+
+        const scope = typeof body?.scope === 'string' ? body.scope.trim() : '';
+        if (!isValidWriteScope(scope)) {
+          return sendJson(res, 400, { ok: false, error: 'Phạm vi khoa/admin không hợp lệ.' });
+        }
+
+        const nowIso = new Date().toISOString();
+        const actor = authResult.user.username;
+
+        if (routePath === '/admin/write-keys/create') {
+          const existing = await getStoredWriteKeyConfig(scope);
+          if (existing) {
+            return sendJson(res, 409, {
+              ok: false,
+              error: 'API chỉnh sửa cho phạm vi này đã được tạo và đang cố định. Hãy dùng nút Làm mới để đổi khóa hoặc Khóa API để tạm ngừng.',
+            });
+          }
+
+          const rawKey = generateWriteApiKey(scope);
+          const salt = crypto.randomBytes(16).toString('hex');
+          const keyHash = hashApiKeyWithSalt(rawKey, salt);
+          const configPayload: StoredScopedWriteKeyConfig = {
+            id: getWriteKeyDocId(scope),
+            scope,
+            scopeType: scope === 'admin' ? 'admin' : 'department',
+            deptId: scope === 'admin' ? null : scope,
+            keyId: crypto.randomBytes(8).toString('hex'),
+            keyPrefix: formatWriteKeyPrefix(rawKey),
+            keyHash,
+            salt,
+            sealedKey: sealApiKey(rawKey),
+            locked: false,
+            version: 1,
+            createdAt: nowIso,
+            createdBy: actor,
+            updatedAt: nowIso,
+            updatedBy: actor,
+            rotatedAt: null,
+            rotatedBy: null,
+            lockedAt: null,
+            lockedBy: null,
+          };
+
+          const { error } = await supabase.from('templates').upsert({
+            id: configPayload.id,
+            data: configPayload,
+          });
+          if (error) {
+            return sendJson(res, 500, { ok: false, error: 'Không thể lưu API chỉnh sửa mới lên cơ sở dữ liệu.' });
+          }
+
+          return sendJson(res, 201, {
+            ok: true,
+            key: serializeWriteKeyForAdmin(scope, configPayload, true),
+          });
+        }
+
+        if (routePath === '/admin/write-keys/rotate') {
+          const existing = await getStoredWriteKeyConfig(scope);
+          if (!existing) {
+            return sendJson(res, 404, { ok: false, error: 'Chưa có API chỉnh sửa cho phạm vi này để làm mới.' });
+          }
+
+          const rawKey = generateWriteApiKey(scope);
+          const salt = crypto.randomBytes(16).toString('hex');
+          const keyHash = hashApiKeyWithSalt(rawKey, salt);
+          const updatedPayload: StoredScopedWriteKeyConfig = {
+            ...existing,
+            id: getWriteKeyDocId(scope),
+            keyId: crypto.randomBytes(8).toString('hex'),
+            keyPrefix: formatWriteKeyPrefix(rawKey),
+            keyHash,
+            salt,
+            sealedKey: sealApiKey(rawKey),
+            version: (existing.version || 1) + 1,
+            updatedAt: nowIso,
+            updatedBy: actor,
+            rotatedAt: nowIso,
+            rotatedBy: actor,
+          };
+
+          const { error } = await supabase.from('templates').upsert({
+            id: updatedPayload.id,
+            data: updatedPayload,
+          });
+          if (error) {
+            return sendJson(res, 500, { ok: false, error: 'Không thể làm mới API chỉnh sửa trên cơ sở dữ liệu.' });
+          }
+
+          return sendJson(res, 200, {
+            ok: true,
+            key: serializeWriteKeyForAdmin(scope, updatedPayload, true),
+          });
+        }
+
+        if (routePath === '/admin/write-keys/lock') {
+          const existing = await getStoredWriteKeyConfig(scope);
+          if (!existing) {
+            return sendJson(res, 404, { ok: false, error: 'Chưa có API chỉnh sửa cho phạm vi này để khóa/mở khóa.' });
+          }
+          if (typeof body?.locked !== 'boolean') {
+            return sendJson(res, 400, { ok: false, error: 'Thiếu trạng thái khóa hợp lệ (locked: true/false).' });
+          }
+
+          const updatedPayload: StoredScopedWriteKeyConfig = {
+            ...existing,
+            id: getWriteKeyDocId(scope),
+            locked: body.locked,
+            updatedAt: nowIso,
+            updatedBy: actor,
+            lockedAt: body.locked ? nowIso : null,
+            lockedBy: body.locked ? actor : null,
+          };
+
+          const { error } = await supabase.from('templates').upsert({
+            id: updatedPayload.id,
+            data: updatedPayload,
+          });
+          if (error) {
+            return sendJson(res, 500, { ok: false, error: 'Không thể cập nhật trạng thái khóa của API chỉnh sửa.' });
+          }
+
+          return sendJson(res, 200, {
+            ok: true,
+            key: serializeWriteKeyForAdmin(scope, updatedPayload, true),
+          });
+        }
+      } catch {
+        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi quản lý API chỉnh sửa.' });
+      }
+    }
+
+    // ---------------------------------------------------------
+    // 2. Authenticated Read-Only & Scoped Read/Write Extension Endpoints
     // ---------------------------------------------------------
     if (method === 'GET' && routePath === '/health') {
       const auth = await authenticateExtensionApiKey(req);
@@ -1068,9 +1915,10 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
 
         return sendJson(res, 200, {
           ok: true,
-          apiVersion: '1.0.0',
+          apiVersion: '2.0.0',
           serverTime: new Date().toISOString(),
           todayVn: getTodayVnIso(),
+          authScope: buildAuthScopePayload(auth),
           counts: {
             appointments: apptCountRes.count ?? 0,
             patients: patCountRes.count ?? 0,
@@ -1116,6 +1964,7 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
         return sendJson(res, 200, {
           ok: true,
           serverTime: new Date().toISOString(),
+          authScope: buildAuthScopePayload(auth),
           categories: ['Lâm sàng', 'Cận lâm sàng', 'Hành chính', 'Khác'],
           departments: DEPARTMENTS,
           procedures: enrichedProcedures,
@@ -1148,19 +1997,29 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
           return sendJson(res, 400, { ok: false, error: 'startDate không được lớn hơn endDate.' });
         }
 
-        const deptId = sanitizeSafeIdentifier(searchParams.get('deptId'));
+        const requestedDeptId = sanitizeSafeIdentifier(searchParams.get('deptId'));
         const performingDeptId = sanitizeSafeIdentifier(searchParams.get('performingDeptId'));
         const patientId = sanitizeSafeIdentifier(searchParams.get('patientId'));
         const staffId = sanitizeSafeIdentifier(searchParams.get('staffId'));
         const procedureId = sanitizeSafeIdentifier(searchParams.get('procedureId'));
-        if ([deptId, performingDeptId, patientId, staffId, procedureId].some(v => v === '')) {
+        if ([requestedDeptId, performingDeptId, patientId, staffId, procedureId].some(v => v === '')) {
           return sendJson(res, 400, { ok: false, error: 'Tham số định danh chứa ký tự không hợp lệ.' });
         }
 
+        if (auth.deptId && requestedDeptId && requestedDeptId !== auth.deptId) {
+          const allowedName = DEPARTMENTS.find(d => d.id === auth.deptId)?.name || auth.deptId;
+          return sendJson(res, 403, {
+            ok: false,
+            error: `API này chỉ được phép truy cập dữ liệu của ${allowedName}.`,
+          });
+        }
+        const deptId = auth.deptId || requestedDeptId;
+
         const patientCodeRaw = (searchParams.get('patientCode') || '').trim().slice(0, 64);
-        const statusRaw = (searchParams.get('status') || '').trim();
-        if (statusRaw && !['Scheduled', 'InProgress', 'Completed', 'Conflict'].includes(statusRaw)) {
-          return sendJson(res, 400, { ok: false, error: 'Tham số status không hợp lệ.' });
+        const rawStatusInput = (searchParams.get('status') || '').trim();
+        const statusRaw = rawStatusInput ? (LEGACY_STATUS_MAP[rawStatusInput] || rawStatusInput) : '';
+        if (statusRaw && !(VALID_APPOINTMENT_STATUSES as readonly string[]).includes(statusRaw)) {
+          return sendJson(res, 400, { ok: false, error: 'Tham số status chỉ nhận: PENDING, IN_PROGRESS, COMPLETED, CONFLICT.' });
         }
 
         const categoryFilter = parseCategoryFilter(searchParams.get('category'));
@@ -1302,10 +2161,18 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
           return sendJson(res, 400, { ok: false, error: 'Tham số date phải có định dạng YYYY-MM-DD hợp lệ.' });
         }
 
-        const deptId = sanitizeSafeIdentifier(searchParams.get('deptId'));
-        if (deptId === '') {
+        const requestedDeptId = sanitizeSafeIdentifier(searchParams.get('deptId'));
+        if (requestedDeptId === '') {
           return sendJson(res, 400, { ok: false, error: 'Tham số deptId không hợp lệ.' });
         }
+        if (auth.deptId && requestedDeptId && requestedDeptId !== auth.deptId) {
+          const allowedName = DEPARTMENTS.find(d => d.id === auth.deptId)?.name || auth.deptId;
+          return sendJson(res, 403, {
+            ok: false,
+            error: `API này chỉ được phép truy cập biến động của ${allowedName}.`,
+          });
+        }
+        const deptId = auth.deptId || requestedDeptId;
 
         const [{ patients, staff, procedures, snapshots }, dayAppointments] = await Promise.all([
           getLookupData(),
@@ -1386,10 +2253,18 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
       if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
 
       try {
-        const deptId = sanitizeSafeIdentifier(searchParams.get('deptId'));
-        if (deptId === '') {
+        const requestedDeptId = sanitizeSafeIdentifier(searchParams.get('deptId'));
+        if (requestedDeptId === '') {
           return sendJson(res, 400, { ok: false, error: 'Tham số deptId không hợp lệ.' });
         }
+        if (auth.deptId && requestedDeptId && requestedDeptId !== auth.deptId) {
+          const allowedName = DEPARTMENTS.find(d => d.id === auth.deptId)?.name || auth.deptId;
+          return sendJson(res, 403, {
+            ok: false,
+            error: `API này chỉ được phép truy cập danh sách bệnh nhân của ${allowedName}.`,
+          });
+        }
+        const deptId = auth.deptId || requestedDeptId;
 
         const statusRaw = (searchParams.get('status') || '').trim();
         const searchNorm = normalizeViText((searchParams.get('search') || '').trim().slice(0, 100));
@@ -1445,6 +2320,233 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
         });
       } catch {
         return sendJson(res, 500, { ok: false, error: 'Không thể tải danh sách bệnh nhân.' });
+      }
+    }
+
+    // ---------------------------------------------------------
+    // 3. Two-Way Write / Edit Endpoints (Requires Write API Key)
+    // ---------------------------------------------------------
+    if (method === 'POST' && routePath === '/procedures') {
+      const auth = await authenticateExtensionApiKey(req);
+      if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+
+      let body: Record<string, any>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err: any) {
+        if (err?.message === 'PAYLOAD_TOO_LARGE') {
+          return sendJson(res, 413, { ok: false, error: 'Dữ liệu gửi lên vượt quá kích thước cho phép.' });
+        }
+        return sendJson(res, 400, { ok: false, error: 'Dữ liệu JSON gửi lên không hợp lệ.' });
+      }
+
+      try {
+        const result = await executeAppointmentWriteOp({
+          action: 'create',
+          id: typeof body?.id === 'string' ? body.id : undefined,
+          payload: body,
+          auth,
+        });
+        if (!result.ok) {
+          return sendJson(res, result.status, { ok: false, error: result.error, current: result.current });
+        }
+        return sendJson(res, 201, {
+          ok: true,
+          authScope: buildAuthScopePayload(auth),
+          appointment: result.appointment,
+          raw: result.raw,
+        });
+      } catch {
+        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi tạo thủ thuật mới.' });
+      }
+    }
+
+    if (method === 'POST' && routePath === '/procedures/sync') {
+      const auth = await authenticateExtensionApiKey(req);
+      if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+      if (!auth.canWrite) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: 'API Key chỉ đọc không có quyền đồng bộ 2 chiều. Vui lòng sử dụng API chỉnh sửa.',
+        });
+      }
+
+      let body: Record<string, any>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err: any) {
+        if (err?.message === 'PAYLOAD_TOO_LARGE') {
+          return sendJson(res, 413, { ok: false, error: 'Dữ liệu gửi lên vượt quá kích thước cho phép.' });
+        }
+        return sendJson(res, 400, { ok: false, error: 'Dữ liệu JSON gửi lên không hợp lệ.' });
+      }
+
+      const operations = Array.isArray(body?.operations) ? body.operations : null;
+      if (!operations || operations.length === 0) {
+        return sendJson(res, 400, { ok: false, error: 'Thiếu danh sách operations để đồng bộ.' });
+      }
+      if (operations.length > 100) {
+        return sendJson(res, 400, { ok: false, error: 'Mỗi lần đồng bộ hàng loạt chỉ cho phép tối đa 100 thủ thuật.' });
+      }
+
+      try {
+        const { patients, staff, procedures } = await getLookupData();
+        const lookups = {
+          patientMap: new Map<string, any>(patients.map(p => [p.id, p])),
+          staffMap: new Map<string, any>(staff.map(s => [s.id, s])),
+          procMap: new Map<string, any>(procedures.map(p => [p.id, p])),
+          deptMap: new Map<string, DepartmentItem>(DEPARTMENTS.map(d => [d.id, d])),
+        };
+
+        const results: any[] = [];
+        let succeeded = 0;
+        let failed = 0;
+        let conflicts = 0;
+
+        for (let i = 0; i < operations.length; i++) {
+          const op = operations[i];
+          const action = op?.action;
+          if (!['create', 'update', 'delete', 'restore'].includes(action)) {
+            failed++;
+            results.push({ index: i, ok: false, status: 400, error: 'action chỉ nhận: create, update, delete, restore.' });
+            continue;
+          }
+
+          const opResult = await executeAppointmentWriteOp({
+            action,
+            id: typeof op?.id === 'string' ? op.id : (typeof op?.appointmentId === 'string' ? op.appointmentId : undefined),
+            payload: op?.data && typeof op.data === 'object' ? op.data : op,
+            expectedUpdatedAt: typeof op?.expectedUpdatedAt === 'string' ? op.expectedUpdatedAt : undefined,
+            auth,
+            lookups,
+          });
+
+          if (opResult.ok) {
+            succeeded++;
+          } else if (opResult.status === 409) {
+            conflicts++;
+          } else {
+            failed++;
+          }
+
+          results.push({
+            index: i,
+            action,
+            id: opResult.id || op?.id || null,
+            ok: opResult.ok,
+            status: opResult.status,
+            error: opResult.error || null,
+            appointment: opResult.appointment || null,
+            current: opResult.current || null,
+          });
+        }
+
+        return sendJson(res, 200, {
+          ok: true,
+          serverTime: new Date().toISOString(),
+          authScope: buildAuthScopePayload(auth),
+          summary: {
+            total: operations.length,
+            succeeded,
+            failed,
+            conflicts,
+          },
+          results,
+        });
+      } catch {
+        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi đồng bộ hàng loạt thủ thuật.' });
+      }
+    }
+
+    const restoreMatch = routePath.match(/^\/procedures\/([a-zA-Z0-9_.-]+)\/restore$/);
+    if (method === 'POST' && restoreMatch) {
+      const auth = await authenticateExtensionApiKey(req);
+      if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+
+      try {
+        const result = await executeAppointmentWriteOp({
+          action: 'restore',
+          id: restoreMatch[1],
+          auth,
+        });
+        if (!result.ok) {
+          return sendJson(res, result.status, { ok: false, error: result.error, current: result.current });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          authScope: buildAuthScopePayload(auth),
+          appointment: result.appointment,
+          raw: result.raw,
+        });
+      } catch {
+        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi khôi phục thủ thuật.' });
+      }
+    }
+
+    const singleProcMatch = routePath.match(/^\/procedures\/([a-zA-Z0-9_.-]+)$/);
+    if (singleProcMatch && singleProcMatch[1] !== 'changes' && singleProcMatch[1] !== 'sync') {
+      const procApptId = singleProcMatch[1];
+
+      if (method === 'PATCH' || method === 'PUT') {
+        const auth = await authenticateExtensionApiKey(req);
+        if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+
+        let body: Record<string, any>;
+        try {
+          body = await readJsonBody(req);
+        } catch (err: any) {
+          if (err?.message === 'PAYLOAD_TOO_LARGE') {
+            return sendJson(res, 413, { ok: false, error: 'Dữ liệu gửi lên vượt quá kích thước cho phép.' });
+          }
+          return sendJson(res, 400, { ok: false, error: 'Dữ liệu JSON gửi lên không hợp lệ.' });
+        }
+
+        try {
+          const result = await executeAppointmentWriteOp({
+            action: 'update',
+            id: procApptId,
+            payload: body,
+            expectedUpdatedAt: typeof body?.expectedUpdatedAt === 'string' ? body.expectedUpdatedAt : undefined,
+            auth,
+          });
+          if (!result.ok) {
+            return sendJson(res, result.status, { ok: false, error: result.error, current: result.current });
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            authScope: buildAuthScopePayload(auth),
+            appointment: result.appointment,
+            raw: result.raw,
+          });
+        } catch {
+          return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi cập nhật thủ thuật.' });
+        }
+      }
+
+      if (method === 'DELETE') {
+        const auth = await authenticateExtensionApiKey(req);
+        if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+
+        try {
+          const result = await executeAppointmentWriteOp({
+            action: 'delete',
+            id: procApptId,
+            expectedUpdatedAt: (searchParams.get('expectedUpdatedAt') || '').trim() || undefined,
+            auth,
+          });
+          if (!result.ok) {
+            return sendJson(res, result.status, { ok: false, error: result.error, current: result.current });
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            authScope: buildAuthScopePayload(auth),
+            deletedId: result.id,
+            isDeleted: true,
+            appointment: result.appointment,
+          });
+        } catch {
+          return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi xóa mềm thủ thuật.' });
+        }
       }
     }
 
