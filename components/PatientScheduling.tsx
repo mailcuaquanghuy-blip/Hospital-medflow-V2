@@ -206,6 +206,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
   }, []);
 
   const [showConflictedOnly, setShowConflictedOnly] = useState<boolean>(() => sessionStorage.getItem(`medflow_sched_conflict_${deptKey}`) === 'true');
+  const [showUnassignedKtvOnly, setShowUnassignedKtvOnly] = useState<boolean>(false);
   const [filterAdmissionDate, setFilterAdmissionDate] = useState<string>(() => sessionStorage.getItem(`medflow_sched_admDate_${deptKey}`) || '');
   const [showDischarged, setShowDischarged] = useState<string>(() => sessionStorage.getItem(`medflow_sched_discharged_${deptKey}`) || 'ALL');
   const [isFilterMenuOpen, setIsFilterMenuOpen] = useState(false);
@@ -577,6 +578,16 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
     return issuePatients;
   }, [activeApptsToday, allDynamicConflicts]);
 
+  const patientIdsUnassignedKtv = useMemo(() => {
+    const waiting = new Set<string>();
+    activeApptsToday.forEach(a => {
+      if (!a.isDeleted && a.status === 'PENDING' && !a.staffId) {
+        waiting.add(a.patientId);
+      }
+    });
+    return waiting;
+  }, [activeApptsToday]);
+
   const filteredPatients = visiblePatients.filter(p => {
     const term = searchTerm.trim().toLowerCase();
     const matchesSearch = !term || 
@@ -596,13 +607,14 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
     
     const hasConflictAppt = patientIdsWithIssues.has(p.id);
     const matchesConflict = !showConflictedOnly || hasConflictAppt;
+    const matchesUnassignedKtv = currentDept.id === 'dept_xetnghiem' || !showUnassignedKtvOnly || patientIdsUnassignedKtv.has(p.id);
     
     // Fix: Discharged patients should be visible if showDischarged is true, even if they are "scheduled"
     const isDischarged = p.status === 'DISCHARGED';
     
     const matchesModified = !filterModifiedOnly || deviations.some(d => d.patientId === p.id && d.date === currentDate);
     
-    return matchesSearch && matchesDept && matchesAdmissionDate && matchesProcedure && matchesNoProcedure && matchesStaff && matchesBedType && matchesConflict && matchesModified;
+    return matchesSearch && matchesDept && matchesAdmissionDate && matchesProcedure && matchesNoProcedure && matchesStaff && matchesBedType && matchesConflict && matchesUnassignedKtv && matchesModified;
   }).sort((a, b) => {
     // Prioritize patients admitted by current department
     const aIsCurrent = a.admittedByDeptId === currentDept.id;
@@ -648,6 +660,10 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
   const issueCount = useMemo(() => {
     return visiblePatients.filter(p => patientIdsWithIssues.has(p.id)).length;
   }, [visiblePatients, patientIdsWithIssues]);
+
+  const unassignedKtvCount = useMemo(() => {
+    return visiblePatients.filter(p => patientIdsUnassignedKtv.has(p.id)).length;
+  }, [visiblePatients, patientIdsUnassignedKtv]);
 
   const getPatientAppointmentsForDate = (patientId: string) => {
     const raw = patientApptsMap.get(patientId) || [];
@@ -1722,7 +1738,10 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
               <FolderOpen size={17} className={activeTab === 'TEMPLATES' ? 'text-white' : 'text-slate-600'} />
             </button>
 
-            {activeTab === 'SCHEDULING' && (
+            {activeTab === 'SCHEDULING' &&
+              currentDept.id !== 'dept_xetnghiem' &&
+              currentDept.id !== 'dept_cdha' &&
+              currentDept.id !== 'dept_phcn' && (
               <>
                 <div className="w-px h-5 bg-slate-200 mx-0.5" />
                 <button 
@@ -2048,11 +2067,12 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                   </div>
 
                   {/* Quick Filters for Rapid Sorting and Toggling */}
-                  <div className="flex gap-2 py-1.5 shrink-0 border-b border-slate-100 mb-1">
+                  <div className="flex flex-wrap gap-2 py-1.5 shrink-0 border-b border-slate-100 mb-1">
                     <button
                       onClick={() => {
                         setShowNoProcedureOnly(!showNoProcedureOnly);
                         setShowConflictedOnly(false);
+                        setShowUnassignedKtvOnly(false);
                       }}
                       className={`flex-1 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border flex items-center justify-center gap-1.5 ${
                         showNoProcedureOnly
@@ -2066,6 +2086,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                       onClick={() => {
                         setShowConflictedOnly(!showConflictedOnly);
                         setShowNoProcedureOnly(false);
+                        setShowUnassignedKtvOnly(false);
                       }}
                       className={`flex-1 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border flex items-center justify-center gap-1.5 ${
                         showConflictedOnly
@@ -2075,6 +2096,22 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                     >
                       Bị trùng/Lỗi ({issueCount})
                     </button>
+                    {isSupportDept && currentDept.id !== 'dept_xetnghiem' && (
+                      <button
+                        onClick={() => {
+                          setShowUnassignedKtvOnly(!showUnassignedKtvOnly);
+                          setShowNoProcedureOnly(false);
+                          setShowConflictedOnly(false);
+                        }}
+                        className={`w-full py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border flex items-center justify-center gap-1.5 ${
+                          showUnassignedKtvOnly
+                            ? 'bg-amber-500 text-white border-amber-500 shadow-sm shadow-amber-100'
+                            : 'bg-amber-50/70 text-amber-800 border-amber-200 hover:bg-amber-50'
+                        }`}
+                      >
+                        Chờ phân KTV ({unassignedKtvCount})
+                      </button>
+                    )}
                   </div>
 
                   {isSupportDept && (
@@ -2162,6 +2199,11 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                   {p.insuranceLevel && (
                                     <span className="text-[12px] font-extrabold px-2 py-0.5 rounded uppercase tracking-wider bg-emerald-100 text-emerald-800 border border-emerald-200/50">
                                       BH: {p.insuranceLevel}
+                                    </span>
+                                  )}
+                                  {isSupportDept && currentDept.id !== 'dept_xetnghiem' && patientIdsUnassignedKtv.has(p.id) && (
+                                    <span className="text-[11px] font-extrabold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-300 border-dashed">
+                                      Chờ phân KTV
                                     </span>
                                   )}
                               </div>
@@ -2508,13 +2550,14 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                     const top = appt.rowIndex * 190 + 20;
                                     const canEdit = canEditCurrentDept && (currentUser.role === UserRole.ADMIN || (currentUser.editableDeptIds && currentUser.editableDeptIds.includes(appt.deptId)));
                                     const isAuthorizedCard = canEdit;
+                                    const isLabAppt = (proc?.deptId || appt.deptId) === 'dept_xetnghiem';
                                     
                                     return (
                                         <div key={appt.id} className="absolute flex items-start gap-3.5" style={{ top, left, zIndex: isDragging ? 50 : 20 }}>
                                             {/* Card Container */}
                                             <div className="relative shrink-0">
                                                 <div 
-                                                    className={`rounded-2xl border-2 shadow-lg flex flex-col overflow-hidden transition-all bg-white ${isDragging ? 'cursor-grabbing scale-105 shadow-2xl ring-4 ring-primary/20' : 'cursor-pointer hover:shadow-xl hover:-translate-y-0.5'} ${hasConflict ? 'border-rose-500 ring-rose-500/10' : hasWarning ? 'border-amber-500 ring-amber-500/10' : (appt.deptId === currentDept.id ? 'border-sky-500 shadow-sky-100/50' : (isAuthorizedCard ? 'border-sky-300 opacity-95' : 'border-slate-200 opacity-40 grayscale blur-[0.7px] pointer-events-none'))}`} 
+                                                    className={`rounded-2xl border-2 shadow-lg flex flex-col overflow-hidden transition-all bg-white ${isDragging ? 'cursor-grabbing scale-105 shadow-2xl ring-4 ring-primary/20' : 'cursor-pointer hover:shadow-xl hover:-translate-y-0.5'} ${hasConflict ? 'border-rose-500 ring-rose-500/10' : hasWarning ? 'border-amber-500 ring-amber-500/10' : (!isLabAppt && !staffMember && appt.status === 'PENDING' ? 'border-dashed border-amber-400 bg-amber-50/20' : (appt.deptId === currentDept.id ? 'border-sky-500 shadow-sky-100/50' : (isAuthorizedCard ? 'border-sky-300 opacity-95' : 'border-slate-200 opacity-40 grayscale blur-[0.7px] pointer-events-none')))}`} 
                                                     style={{ width: cardWidth, height: cardHeight }} 
                                                     onClick={() => !isReferralFinished && isAuthorizedCard && onBookAppointment(selectedPatient.id, appt)} 
                                                     onMouseDown={(e) => !isReferralFinished && isAuthorizedCard && handleDragStart(e, appt)}
@@ -2549,18 +2592,30 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
 
                                                     {/* Content Details */}
                                                     <div className="p-2.5 flex flex-col gap-1.5 flex-1 justify-between overflow-hidden">
-                                                       <div className="flex flex-col gap-1 overflow-hidden">
-                                                          <div className="flex items-center gap-2 text-[16px] font-black text-slate-800 truncate">
-                                                             <User size={18} className="text-slate-400 shrink-0" />
-                                                             {staffMember?.name || 'Chưa phân công'}
-                                                          </div>
-                                                          {(appt.assistant1Id || appt.assistant2Id) && (
-                                                            <div className="flex flex-wrap gap-x-2.5 gap-y-1 ml-5">
-                                                              {appt.assistant1Id && <span className="text-[14px] font-extrabold text-slate-650 bg-slate-100/80 px-2 py-0.5 rounded-lg truncate max-w-[210px]" title={"Phụ 1: " + (staff.find(s => s.id === appt.assistant1Id)?.name || "")}>Phụ 1: {staff.find(s => s.id === appt.assistant1Id)?.name}</span>}
-                                                              {appt.assistant2Id && <span className="text-[14px] font-extrabold text-slate-650 bg-slate-100/80 px-2 py-0.5 rounded-lg truncate max-w-[210px]" title={"Phụ 2: " + (staff.find(s => s.id === appt.assistant2Id)?.name || "")}>Phụ 2: {staff.find(s => s.id === appt.assistant2Id)?.name}</span>}
+                                                       {isLabAppt ? (
+                                                         <div className="flex items-center gap-2 text-[15px] font-extrabold text-slate-700 truncate">
+                                                           <Clock size={16} className="text-sky-500 shrink-0" />
+                                                           <span>{appt.startTime} - {appt.endTime}</span>
+                                                         </div>
+                                                       ) : (
+                                                         <div className="flex flex-col gap-1 overflow-hidden">
+                                                            <div className={`flex items-center gap-2 text-[16px] font-black truncate ${!staffMember && appt.status === 'PENDING' ? 'text-amber-700' : 'text-slate-800'}`}>
+                                                               <User size={18} className={!staffMember && appt.status === 'PENDING' ? 'text-amber-500 shrink-0' : 'text-slate-400 shrink-0'} />
+                                                               {staffMember?.name || (appt.status === 'PENDING' ? 'Chờ phân KTV' : 'Chưa phân công')}
                                                             </div>
-                                                          )}
-                                                       </div>
+                                                            {!staffMember && appt.orderedByStaffName && (
+                                                              <div className="text-[12px] font-semibold text-slate-500 ml-6 truncate">
+                                                                BS chỉ định: {appt.orderedByStaffName}
+                                                              </div>
+                                                            )}
+                                                            {(appt.assistant1Id || appt.assistant2Id) && (
+                                                              <div className="flex flex-wrap gap-x-2.5 gap-y-1 ml-5">
+                                                                {appt.assistant1Id && <span className="text-[14px] font-extrabold text-slate-650 bg-slate-100/80 px-2 py-0.5 rounded-lg truncate max-w-[210px]" title={"Phụ 1: " + (staff.find(s => s.id === appt.assistant1Id)?.name || "")}>Phụ 1: {staff.find(s => s.id === appt.assistant1Id)?.name}</span>}
+                                                                {appt.assistant2Id && <span className="text-[14px] font-extrabold text-slate-650 bg-slate-100/80 px-2 py-0.5 rounded-lg truncate max-w-[210px]" title={"Phụ 2: " + (staff.find(s => s.id === appt.assistant2Id)?.name || "")}>Phụ 2: {staff.find(s => s.id === appt.assistant2Id)?.name}</span>}
+                                                              </div>
+                                                            )}
+                                                         </div>
+                                                       )}
 
                                                        <div className="flex flex-wrap gap-1.5 mt-auto">
                                                           {appt.assignedMachineId && (
@@ -2633,8 +2688,11 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                         </div>
                     </div>
 
-                    {/* Nút Thêm chỉ định / Tải mẫu phóng to, cố định góc dưới bên phải khung timeline (đứng yên khi kéo/cuộn timeline) */}
-                    {selectedPatient && (
+                    {/* Nút Thêm chỉ định / Tải mẫu phóng to (ẩn tại Xét nghiệm, CĐHA, PHCN vì đồng bộ hoàn toàn qua Extension) */}
+                    {selectedPatient &&
+                      currentDept.id !== 'dept_xetnghiem' &&
+                      currentDept.id !== 'dept_cdha' &&
+                      currentDept.id !== 'dept_phcn' && (
                       <div className="absolute bottom-6 right-6 z-40 pointer-events-auto">
                         {isSupportDept ? (
                           <button 

@@ -1384,6 +1384,9 @@ function enrichAppointment(
     status: appt.status,
     isDeleted: Boolean(appt.isDeleted),
     updatedAt: appt.updatedAt || null,
+    hisOrderId: appt.hisOrderId || null,
+    orderedByStaffName: appt.orderedByStaffName || null,
+    unassignedKtv: !appt.staffId,
   };
 }
 
@@ -2547,6 +2550,590 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
         } catch {
           return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi xóa mềm thủ thuật.' });
         }
+      }
+    }
+
+    // ---------------------------------------------------------
+    // 4. Master 1-Button HIS Orders Sync (Auto-Referrals + Unassigned KTV Queue)
+    // ---------------------------------------------------------
+    if (method === 'POST' && routePath === '/orders/sync') {
+      const auth = await authenticateExtensionApiKey(req);
+      if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+      if (!auth.canWrite) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: 'API Key chỉ đọc không có quyền đồng bộ chỉ định từ HIS. Vui lòng sử dụng API chỉnh sửa.',
+        });
+      }
+
+      let body: Record<string, any>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err: any) {
+        if (err?.message === 'PAYLOAD_TOO_LARGE') {
+          return sendJson(res, 413, { ok: false, error: 'Dữ liệu gửi lên vượt quá kích thước cho phép.' });
+        }
+        return sendJson(res, 400, { ok: false, error: 'Dữ liệu JSON gửi lên không hợp lệ.' });
+      }
+
+      const normalizeIncomingIsoDate = (raw: unknown): string => {
+        const s = typeof raw === 'string' ? raw.trim() : '';
+        if (!s) return '';
+        if (isValidIsoDate(s)) return s;
+        const dmy = s.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})/);
+        if (dmy) {
+          const iso = `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+          return isValidIsoDate(iso) ? iso : '';
+        }
+        const ymd = s.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})/);
+        if (ymd) {
+          const iso = `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+          return isValidIsoDate(iso) ? iso : '';
+        }
+        return '';
+      };
+
+      const normalizeIncomingHHmm = (raw: unknown): string => {
+        const s = typeof raw === 'string' ? raw.trim() : '';
+        if (!s) return '';
+        const match = s.match(/(\d{1,2}):(\d{2})/);
+        if (!match) return '';
+        const hhmm = `${match[1].padStart(2, '0')}:${match[2]}`;
+        return isValidHHmm(hhmm) ? hhmm : '';
+      };
+
+      const minutesToHHmm = (totalMin: number): string => {
+        const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.round(totalMin)));
+        const h = Math.floor(clamped / 60);
+        const m = clamped % 60;
+        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+      };
+
+      const rawDeptId = sanitizeSafeIdentifier(
+        body?.workingDeptId ?? body?.hisDeptId ?? body?.deptId ?? '',
+        64
+      );
+      if (rawDeptId === '') {
+        return sendJson(res, 400, { ok: false, error: 'Mã khoa làm việc (workingDeptId) chứa ký tự không hợp lệ.' });
+      }
+      const rawDeptName = typeof (body?.workingDeptName ?? body?.hisDeptName ?? body?.deptName) === 'string'
+        ? String(body?.workingDeptName ?? body?.hisDeptName ?? body?.deptName).trim()
+        : '';
+
+      let workingDept: DepartmentItem | undefined;
+      if (rawDeptId) {
+        workingDept = DEPARTMENTS.find(d => d.id === rawDeptId);
+      } else if (rawDeptName) {
+        const normTarget = normalizeViText(rawDeptName).replace(/^khoa\s+/, '').trim();
+        workingDept = DEPARTMENTS.find(d => {
+          const normD = normalizeViText(d.name).replace(/^khoa\s+/, '').trim();
+          return normD === normTarget || (normTarget && (normD.includes(normTarget) || normTarget.includes(normD)));
+        });
+      } else if (auth.deptId) {
+        workingDept = DEPARTMENTS.find(d => d.id === auth.deptId);
+      }
+
+      if (!workingDept) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: 'Không xác định được Khoa làm việc hợp lệ (cần gửi workingDeptId hoặc workingDeptName).',
+        });
+      }
+
+      if (auth.deptId && workingDept.id !== auth.deptId) {
+        const allowedName = DEPARTMENTS.find(d => d.id === auth.deptId)?.name || auth.deptId;
+        return sendJson(res, 403, {
+          ok: false,
+          error: `API này chỉ được phép đồng bộ chỉ định từ ${allowedName}, không được phép dùng cho ${workingDept.name}.`,
+        });
+      }
+
+      const workingDate = normalizeIncomingIsoDate(
+        body?.workingDate ?? body?.hisWorkingDate ?? body?.activeDate ?? body?.date
+      );
+      if (!workingDate) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: 'Thiếu hoặc sai định dạng ngày làm việc (workingDate: YYYY-MM-DD hoặc DD/MM/YYYY).',
+        });
+      }
+
+      const orders = Array.isArray(body?.orders) ? body.orders : null;
+      if (!orders || orders.length === 0) {
+        return sendJson(res, 400, { ok: false, error: 'Thiếu danh sách chỉ định (orders) để đồng bộ.' });
+      }
+      if (orders.length > 200) {
+        return sendJson(res, 400, { ok: false, error: 'Mỗi lần đồng bộ chỉ định tổng cho phép tối đa 200 dòng.' });
+      }
+
+      const updateExistingTime = body?.updateExistingTime !== false;
+      const autoReferralDepts = new Set(['dept_xetnghiem', 'dept_cdha', 'dept_phcn']);
+
+      try {
+        const [{ patients, staff, procedures }, existingApptsInWindow] = await Promise.all([
+          getLookupData(),
+          fetchSupabaseTablePaged<any>('appointments', { date: workingDate }),
+        ]);
+
+        const deptMap = new Map<string, DepartmentItem>(DEPARTMENTS.map(d => [d.id, d]));
+        const patientById = new Map<string, any>(patients.map(p => [p.id, p]));
+        const staffById = new Map<string, any>(staff.map(s => [s.id, s]));
+        const procById = new Map<string, any>(procedures.map(p => [p.id, p]));
+
+        const matchPatient = (item: any): any | null => {
+          const pid = sanitizeSafeIdentifier(item?.patientId, 80);
+          if (pid && patientById.has(pid)) return patientById.get(pid);
+
+          const pCode = typeof item?.patientCode === 'string' ? item.patientCode.trim().toLowerCase() : '';
+          if (pCode) {
+            const foundByCode = patients.find(
+              p =>
+                String(p?.code || '').trim().toLowerCase() === pCode &&
+                (p.admittedByDeptId === workingDept!.id || !workingDept!.type || workingDept!.type === 'SUPPORT')
+            ) || patients.find(p => String(p?.code || '').trim().toLowerCase() === pCode);
+            if (foundByCode) return foundByCode;
+          }
+
+          const pNameNorm = normalizeViText(typeof item?.patientName === 'string' ? item.patientName : '');
+          if (pNameNorm) {
+            const yobDigits = String(item?.yob || '').replace(/\D/g, '').slice(0, 4);
+            const candidates = patients.filter(p => {
+              if (p.admittedByDeptId !== workingDept!.id) return false;
+              if (normalizeViText(p.name) !== pNameNorm) return false;
+              if (yobDigits && p.dob) {
+                const py = String(p.dob).slice(0, 4);
+                return py === yobDigits;
+              }
+              return true;
+            });
+            if (candidates.length === 1) return candidates[0];
+          }
+          return null;
+        };
+
+        const matchProcedure = (item: any): any | null => {
+          const prId = sanitizeSafeIdentifier(item?.procedureId, 80);
+          if (prId && procById.has(prId)) return procById.get(prId);
+
+          const rawName = typeof item?.procedureName === 'string' ? item.procedureName.trim() : '';
+          const normName = normalizeViText(rawName);
+          if (!normName) return null;
+
+          // Prefer exact match in workingDept or support auto-referral depts
+          const exactMatches = procedures.filter(p => normalizeViText(p.name) === normName);
+          if (exactMatches.length === 1) return exactMatches[0];
+          if (exactMatches.length > 1) {
+            return (
+              exactMatches.find(p => p.deptId === workingDept!.id) ||
+              exactMatches.find(p => autoReferralDepts.has(p.deptId)) ||
+              exactMatches[0]
+            );
+          }
+
+          // Safe partial match (only when unambiguous or scoped to dept/support)
+          const partialMatches = procedures.filter(p => {
+            const pn = normalizeViText(p.name);
+            return pn.length >= 4 && (normName.includes(pn) || pn.includes(normName));
+          });
+          if (partialMatches.length === 1) return partialMatches[0];
+          if (partialMatches.length > 1) {
+            const sameDept = partialMatches.filter(p => p.deptId === workingDept!.id);
+            if (sameDept.length === 1) return sameDept[0];
+            // Pick longest matching catalog name for specificity
+            partialMatches.sort((a, b) => normalizeViText(b.name).length - normalizeViText(a.name).length);
+            if (normalizeViText(partialMatches[0].name).length > normalizeViText(partialMatches[1].name).length) {
+              return partialMatches[0];
+            }
+          }
+          return null;
+        };
+
+        const matchDoctorStaff = (item: any, targetDeptId: string): any | null => {
+          const sid = sanitizeSafeIdentifier(item?.staffId, 80);
+          if (sid && staffById.has(sid)) return staffById.get(sid);
+
+          const rawDoctor = typeof (item?.doctorName ?? item?.mainStaffName) === 'string'
+            ? String(item?.doctorName ?? item?.mainStaffName).trim()
+            : '';
+          if (!rawDoctor) return null;
+          const normDoc = normalizeViText(rawDoctor).replace(/^(bs|bsc|bsci|bscki|bsckii|ths|ts|ds|ys|dd|ktv)\s+/i, '').trim();
+          if (!normDoc) return null;
+
+          const activeCandidates = staff.filter(s => !s.isResigned);
+          const exact = activeCandidates.filter(s => {
+            const sn = normalizeViText(s.name).replace(/^(bs|bsc|bsci|bscki|bsckii|ths|ts|ds|ys|dd|ktv)\s+/i, '').trim();
+            return sn === normDoc;
+          });
+          if (exact.length === 1) return exact[0];
+          if (exact.length > 1) {
+            return exact.find(s => s.deptId === targetDeptId) || exact[0];
+          }
+          return null;
+        };
+
+        const resolveProcDurationMinutes = (proc: any): number => {
+          const opts = Array.isArray(proc?.durationOptions) ? proc.durationOptions.filter((o: any) => !o?.isDeleted) : [];
+          const defOpt = opts.find((o: any) => o?.isDefault) || opts[0];
+          const dur = Number(defOpt?.durationMinutes ?? proc?.durationMinutes ?? 15);
+          return Number.isFinite(dur) && dur > 0 && dur <= 480 ? Math.round(dur) : 15;
+        };
+
+        const isReferralMatchForDept = (ref: any, deptId: string): boolean => {
+          const s = String(ref?.specialty || '').toLowerCase().trim();
+          const dName = (deptMap.get(deptId)?.name || '').toLowerCase().trim();
+          return (
+            s === deptId.toLowerCase() ||
+            (dName && (s === dName || dName.includes(s) || s.includes(dName))) ||
+            (deptId === 'dept_phcn' && s.includes('phcn')) ||
+            (deptId === 'dept_cdha' && s.includes('cdha')) ||
+            (deptId === 'dept_xetnghiem' && s.includes('xetnghiem'))
+          );
+        };
+
+        const apptsPool: any[] = existingApptsInWindow.filter(a => a && !a.isDeleted);
+        const apptsByExtraDate = new Map<string, any[]>();
+        apptsByExtraDate.set(workingDate, apptsPool);
+
+        const getApptsForDate = async (dateIso: string): Promise<any[]> => {
+          if (apptsByExtraDate.has(dateIso)) return apptsByExtraDate.get(dateIso)!;
+          const fetched = (await fetchSupabaseTablePaged<any>('appointments', { date: dateIso })).filter(a => a && !a.isDeleted);
+          apptsByExtraDate.set(dateIso, fetched);
+          return fetched;
+        };
+
+        const modifiedPatients = new Map<string, any>();
+        const deptStats = new Map<string, { deptId: string; deptName: string; created: number; updated: number; unchanged: number }>();
+        const bumpDeptStat = (deptId: string, kind: 'created' | 'updated' | 'unchanged') => {
+          if (!deptStats.has(deptId)) {
+            deptStats.set(deptId, {
+              deptId,
+              deptName: deptMap.get(deptId)?.name || deptId,
+              created: 0,
+              updated: 0,
+              unchanged: 0,
+            });
+          }
+          deptStats.get(deptId)![kind]++;
+        };
+
+        const summary = {
+          total: orders.length,
+          created: 0,
+          updated: 0,
+          unchanged: 0,
+          skipped: 0,
+          referralsCreated: 0,
+          referralsUpdated: 0,
+        };
+        const results: any[] = [];
+        const nowIso = new Date().toISOString();
+
+        for (let i = 0; i < orders.length; i++) {
+          const item = orders[i] || {};
+          const rawHisOrderId = sanitizeSafeIdentifier(item?.hisOrderId ?? item?.orderId ?? '', 80);
+          const hisOrderId = rawHisOrderId && rawHisOrderId !== '' ? rawHisOrderId : null;
+
+          const patient = matchPatient(item);
+          if (!patient) {
+            summary.skipped++;
+            results.push({
+              index: i,
+              hisOrderId,
+              status: 'skipped',
+              reason: 'Không tìm thấy bệnh nhân khớp trên MedFlow (hãy đồng bộ danh sách bệnh nhân trước).',
+            });
+            continue;
+          }
+
+          // Strict department isolation: clinical write keys can only push orders for their own department's patients
+          if (auth.deptId && patient.admittedByDeptId && patient.admittedByDeptId !== auth.deptId) {
+            summary.skipped++;
+            results.push({
+              index: i,
+              hisOrderId,
+              patientId: patient.id,
+              status: 'skipped',
+              reason: 'Bệnh nhân không thuộc khoa được cấp quyền của khóa API này.',
+            });
+            continue;
+          }
+
+          const proc = matchProcedure(item);
+          if (!proc) {
+            summary.skipped++;
+            results.push({
+              index: i,
+              hisOrderId,
+              patientId: patient.id,
+              patientName: patient.name,
+              status: 'skipped',
+              reason: `Chưa khớp được thủ thuật "${String(item?.procedureName || item?.procedureId || '').trim()}" trong danh mục MedFlow.`,
+            });
+            continue;
+          }
+
+          const orderDate = normalizeIncomingIsoDate(item?.orderDate ?? item?.date) || workingDate;
+          const orderTime = normalizeIncomingHHmm(item?.orderTime ?? item?.startTime);
+          if (!orderTime) {
+            summary.skipped++;
+            results.push({
+              index: i,
+              hisOrderId,
+              patientId: patient.id,
+              procedureId: proc.id,
+              status: 'skipped',
+              reason: 'Thiếu hoặc sai định dạng giờ chỉ định (orderTime: HH:mm).',
+            });
+            continue;
+          }
+
+          const providedEndTime = normalizeIncomingHHmm(item?.endTime);
+          const startMin = timeStringToMinutes(orderTime);
+          const durationMin = resolveProcDurationMinutes(proc);
+          const endTime = providedEndTime && timeStringToMinutes(providedEndTime) > startMin
+            ? providedEndTime
+            : minutesToHHmm(startMin + durationMin);
+
+          const rawDoctorName = typeof (item?.doctorName ?? item?.mainStaffName) === 'string'
+            ? String(item?.doctorName ?? item?.mainStaffName).trim().slice(0, 120)
+            : '';
+
+          const perfDeptId: string = proc.deptId || patient.admittedByDeptId || workingDept.id;
+          const isAutoReferralSupport = autoReferralDepts.has(perfDeptId);
+          const targetDeptId = isAutoReferralSupport
+            ? perfDeptId
+            : (patient.admittedByDeptId || workingDept.id);
+
+          // Step A: Silent auto-creation / update of Patient.referrals for XN, CĐHA, PHCN
+          let referralAction: 'none' | 'created' | 'updated' | 'existing' = 'none';
+          if (isAutoReferralSupport) {
+            const currentPat = modifiedPatients.get(patient.id) || { ...patient };
+            const currentRefs: any[] = Array.isArray(currentPat.referrals) ? currentPat.referrals.map((r: any) => ({ ...r })) : [];
+            const activeIdx = currentRefs.findIndex(
+              r => isReferralMatchForDept(r, perfDeptId) && r.status !== 'FINISHED'
+            );
+
+            if (activeIdx === -1) {
+              const newRef: Record<string, any> = {
+                specialty: perfDeptId,
+                timestamp: orderTime,
+                fromDeptId: patient.admittedByDeptId || workingDept.id,
+                referralDate: orderDate,
+                status: 'ACTIVE',
+                procedureIds: [proc.id],
+              };
+              currentRefs.push(newRef);
+              currentPat.referrals = currentRefs;
+              currentPat.updatedAt = nowIso;
+              modifiedPatients.set(patient.id, currentPat);
+              referralAction = 'created';
+              summary.referralsCreated++;
+            } else {
+              const existingRef = currentRefs[activeIdx];
+              const existingProcIds: string[] = Array.isArray(existingRef.procedureIds) ? [...existingRef.procedureIds] : [];
+              let refChanged = false;
+              if (!existingProcIds.includes(proc.id)) {
+                existingProcIds.push(proc.id);
+                existingRef.procedureIds = existingProcIds;
+                refChanged = true;
+              }
+              if (
+                existingRef.referralDate === orderDate &&
+                (!existingRef.timestamp || timeStringToMinutes(orderTime) < timeStringToMinutes(existingRef.timestamp))
+              ) {
+                existingRef.timestamp = orderTime;
+                refChanged = true;
+              }
+              if (refChanged) {
+                currentRefs[activeIdx] = existingRef;
+                currentPat.referrals = currentRefs;
+                currentPat.updatedAt = nowIso;
+                modifiedPatients.set(patient.id, currentPat);
+                referralAction = 'updated';
+                summary.referralsUpdated++;
+              } else {
+                referralAction = 'existing';
+              }
+            }
+          }
+
+          // Step B: Match existing appointment idempotently
+          const dayAppts = await getApptsForDate(orderDate);
+          let existingAppt: any | undefined;
+          if (hisOrderId) {
+            existingAppt = dayAppts.find(a => a.hisOrderId && a.hisOrderId === hisOrderId);
+          }
+          if (!existingAppt) {
+            existingAppt = dayAppts.find(
+              a =>
+                a.patientId === patient.id &&
+                a.procedureId === proc.id &&
+                a.date === orderDate &&
+                (!hisOrderId || !a.hisOrderId)
+            );
+          }
+
+          const notesStr = typeof item?.notes === 'string' && item.notes.trim()
+            ? item.notes.trim().slice(0, 1000)
+            : null;
+
+          if (existingAppt) {
+            const timeChanged = existingAppt.startTime !== orderTime || (providedEndTime && existingAppt.endTime !== endTime);
+            const metaChanged =
+              (hisOrderId && !existingAppt.hisOrderId) ||
+              (rawDoctorName && !existingAppt.orderedByStaffName);
+
+            if ((updateExistingTime && timeChanged) || metaChanged) {
+              const updatedRecord: Record<string, any> = {
+                ...existingAppt,
+                id: existingAppt.id,
+                startTime: updateExistingTime && timeChanged ? orderTime : existingAppt.startTime,
+                endTime: updateExistingTime && timeChanged ? endTime : existingAppt.endTime,
+                updatedAt: nowIso,
+              };
+              if (hisOrderId && !updatedRecord.hisOrderId) updatedRecord.hisOrderId = hisOrderId;
+              if (rawDoctorName && !updatedRecord.orderedByStaffName) updatedRecord.orderedByStaffName = rawDoctorName;
+              if (notesStr && !updatedRecord.notes) updatedRecord.notes = notesStr;
+
+              const { error } = await supabase.from('appointments').upsert({ id: existingAppt.id, data: updatedRecord });
+              if (error) {
+                summary.skipped++;
+                results.push({ index: i, hisOrderId, status: 'skipped', reason: 'Lỗi ghi cơ sở dữ liệu khi cập nhật thủ thuật.' });
+                continue;
+              }
+              const idxInPool = dayAppts.findIndex(a => a.id === existingAppt.id);
+              if (idxInPool >= 0) dayAppts[idxInPool] = updatedRecord;
+              summary.updated++;
+              bumpDeptStat(updatedRecord.deptId || targetDeptId, 'updated');
+              results.push({
+                index: i,
+                hisOrderId,
+                status: 'updated',
+                appointmentId: existingAppt.id,
+                targetDeptId: updatedRecord.deptId || targetDeptId,
+                targetDeptName: deptMap.get(updatedRecord.deptId || targetDeptId)?.name || targetDeptId,
+                startTime: updatedRecord.startTime,
+                endTime: updatedRecord.endTime,
+                unassignedKtv: !updatedRecord.staffId,
+                referralAction,
+              });
+            } else {
+              summary.unchanged++;
+              bumpDeptStat(existingAppt.deptId || targetDeptId, 'unchanged');
+              results.push({
+                index: i,
+                hisOrderId,
+                status: 'unchanged',
+                appointmentId: existingAppt.id,
+                targetDeptId: existingAppt.deptId || targetDeptId,
+                targetDeptName: deptMap.get(existingAppt.deptId || targetDeptId)?.name || targetDeptId,
+                unassignedKtv: !existingAppt.staffId,
+                referralAction,
+              });
+            }
+            continue;
+          }
+
+          // Step C: Create new appointment
+          let assignedStaffId = '';
+          let orderingDoctorLabel = rawDoctorName || null;
+          if (!isAutoReferralSupport) {
+            const matchedDoctor = matchDoctorStaff(item, targetDeptId);
+            if (!matchedDoctor) {
+              summary.skipped++;
+              results.push({
+                index: i,
+                hisOrderId,
+                patientId: patient.id,
+                patientName: patient.name,
+                procedureId: proc.id,
+                procedureName: proc.name,
+                status: 'skipped',
+                reason: rawDoctorName
+                  ? `Chưa tìm thấy bác sĩ "${rawDoctorName}" trong danh sách nhân sự MedFlow.`
+                  : 'Thiếu thông tin bác sĩ chỉ định cho thủ thuật của khoa lâm sàng.',
+              });
+              continue;
+            }
+            assignedStaffId = matchedDoctor.id;
+            orderingDoctorLabel = orderingDoctorLabel || matchedDoctor.name;
+          }
+
+          const newApptId = `appt_his_${crypto.randomBytes(6).toString('hex')}`;
+          const newRecord: Record<string, any> = {
+            id: newApptId,
+            patientId: patient.id,
+            staffId: assignedStaffId, // '' for XN/CĐHA/PHCN waiting queue ("Chờ phân KTV")
+            assistant1Id: null,
+            assistant2Id: null,
+            procedureId: proc.id,
+            deptId: targetDeptId,
+            date: orderDate,
+            startTime: orderTime,
+            endTime,
+            status: 'PENDING',
+            notes: notesStr,
+            assignedMachineId: null,
+            machineShiftId: null,
+            isDeleted: false,
+            updatedAt: nowIso,
+            hisOrderId,
+            orderedByStaffName: orderingDoctorLabel,
+          };
+
+          const { error } = await supabase.from('appointments').upsert({ id: newApptId, data: newRecord });
+          if (error) {
+            summary.skipped++;
+            results.push({ index: i, hisOrderId, status: 'skipped', reason: 'Lỗi ghi cơ sở dữ liệu khi tạo thủ thuật mới.' });
+            continue;
+          }
+          dayAppts.push(newRecord);
+          summary.created++;
+          bumpDeptStat(targetDeptId, 'created');
+          results.push({
+            index: i,
+            hisOrderId,
+            status: 'created',
+            appointmentId: newApptId,
+            targetDeptId,
+            targetDeptName: deptMap.get(targetDeptId)?.name || targetDeptId,
+            patientName: patient.name,
+            procedureName: proc.name,
+            startTime: orderTime,
+            endTime,
+            unassignedKtv: !assignedStaffId,
+            referralAction,
+          });
+        }
+
+        // Persist silently auto-created / updated Patient.referrals
+        if (modifiedPatients.size > 0) {
+          const patientUpserts = Array.from(modifiedPatients.entries()).map(([id, data]) => ({ id, data }));
+          const { error: patErr } = await supabase.from('patients').upsert(patientUpserts);
+          if (patErr) {
+            return sendJson(res, 500, {
+              ok: false,
+              error: 'Đã đồng bộ chỉ định nhưng gặp lỗi khi tự tạo ngầm phiếu gửi khám chuyên khoa.',
+              summary,
+              byDepartment: Array.from(deptStats.values()),
+              results,
+            });
+          }
+        }
+
+        return sendJson(res, 200, {
+          ok: true,
+          serverTime: nowIso,
+          authScope: buildAuthScopePayload(auth),
+          workingDeptId: workingDept.id,
+          workingDeptName: workingDept.name,
+          workingDate,
+          summary,
+          byDepartment: Array.from(deptStats.values()),
+          results,
+        });
+      } catch {
+        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi đồng bộ tổng chỉ định bác sĩ từ HIS.' });
       }
     }
 

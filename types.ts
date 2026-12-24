@@ -233,6 +233,8 @@ export interface Appointment {
   isPriority?: boolean;
   isDeleted?: boolean;
   updatedAt?: string;
+  hisOrderId?: string | null;
+  orderedByStaffName?: string | null;
 }
 
 export interface Backup {

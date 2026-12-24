@@ -1734,7 +1734,10 @@ export const Timeline: React.FC<TimelineProps> = ({
                   ? 'group-hover:bg-slate-100/90' 
                   : (isBgHighlight ? 'group-hover:bg-rose-100/60' : 'group-hover:bg-slate-50');
                 
-                const marqueeContent = `(${procedureName}) ${displayStartTime} - ${displayEndTime}, ${staffMember?.name}${appt.assistant1Id ? `, Phụ 1: ${staff.find(s => s.id === appt.assistant1Id)?.name}` : ''}${appt.assistant2Id ? `, Phụ 2: ${staff.find(s => s.id === appt.assistant2Id)?.name}` : ''}${appt.assignedMachineId ? `, Máy: ${appt.assignedMachineId.replace(/-/g, '')}` : ''}`;
+                const isLabAppt = procedureDeptId === 'dept_xetnghiem';
+                const marqueeContent = isLabAppt
+                  ? `(${procedureName}) ${displayStartTime} - ${displayEndTime}${appt.assignedMachineId ? `, Máy: ${appt.assignedMachineId.replace(/-/g, '')}` : ''}`
+                  : `(${procedureName}) ${displayStartTime} - ${displayEndTime}, ${staffMember?.name || 'Chờ phân KTV'}${appt.assistant1Id ? `, Phụ 1: ${staff.find(s => s.id === appt.assistant1Id)?.name}` : ''}${appt.assistant2Id ? `, Phụ 2: ${staff.find(s => s.id === appt.assistant2Id)?.name}` : ''}${appt.assignedMachineId ? `, Máy: ${appt.assignedMachineId.replace(/-/g, '')}` : ''}`;
 
                 return (
                   <tr key={appt.id} className={`hover:bg-slate-50 transition-all group min-h-[5rem] ${
@@ -1852,11 +1855,16 @@ export const Timeline: React.FC<TimelineProps> = ({
                         </div>
                     </td>
                     <td className={`p-3 sticky left-[720px] ${stickyCellBg} ${stickyCellHover} z-20 border-r border-slate-100 text-slate-600 w-[200px] min-w-[200px] max-w-[200px]`}>
-                        <div className="flex flex-col gap-1.5">
-                            <span className={`font-bold text-sm ${isDeleted ? 'text-slate-400 line-through' : 'text-slate-800'}`}>{staffMember?.name}</span>
-                            {appt.assistant1Id && <span className={`text-xs ${isDeleted ? 'text-slate-400' : 'text-slate-500'}`}>Phụ 1: <span className={`font-medium ${isDeleted ? 'text-slate-400' : 'text-slate-700'}`}>{staff.find(s => s.id === appt.assistant1Id)?.name}</span></span>}
-                            {appt.assistant2Id && <span className={`text-xs ${isDeleted ? 'text-slate-400' : 'text-slate-500'}`}>Phụ 2: <span className={`font-medium ${isDeleted ? 'text-slate-400' : 'text-slate-700'}`}>{staff.find(s => s.id === appt.assistant2Id)?.name}</span></span>}
-                        </div>
+                        {isLabAppt ? (
+                          <span className="text-xs text-slate-300 font-medium">—</span>
+                        ) : (
+                          <div className="flex flex-col gap-1.5">
+                              <span className={`font-bold text-sm ${isDeleted ? 'text-slate-400 line-through' : (!staffMember ? 'text-amber-700' : 'text-slate-800')}`}>{staffMember?.name || 'Chờ phân KTV'}</span>
+                              {!staffMember && appt.orderedByStaffName && <span className="text-[11px] font-medium text-slate-500">BS chỉ định: {appt.orderedByStaffName}</span>}
+                              {appt.assistant1Id && <span className={`text-xs ${isDeleted ? 'text-slate-400' : 'text-slate-500'}`}>Phụ 1: <span className={`font-medium ${isDeleted ? 'text-slate-400' : 'text-slate-700'}`}>{staff.find(s => s.id === appt.assistant1Id)?.name}</span></span>}
+                              {appt.assistant2Id && <span className={`text-xs ${isDeleted ? 'text-slate-400' : 'text-slate-500'}`}>Phụ 2: <span className={`font-medium ${isDeleted ? 'text-slate-400' : 'text-slate-700'}`}>{staff.find(s => s.id === appt.assistant2Id)?.name}</span></span>}
+                          </div>
+                        )}
                     </td>
                     <td className={`p-3 text-center font-mono sticky left-[920px] ${stickyCellBg} ${stickyCellHover} z-20 text-sm font-semibold border-r border-slate-100 w-[110px] min-w-[110px] max-w-[110px] ${isDeleted ? 'text-slate-400 line-through' : ''}`}>
                         {displayStartTime} - {displayEndTime}
@@ -2089,6 +2097,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                     const dynamicConflicts = !isDeleted ? (allDynamicConflicts.get(appt.id) || []) : [];
                     const hasConflict = dynamicConflicts.some(c => c.level === 1);
 
+                    const isLabBlock = (procedure?.deptId || appt.deptId) === 'dept_xetnghiem';
                     const displayWidth = Math.max(width, 100);
 
                     return (
@@ -2115,7 +2124,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                                 'bg-emerald-500 border-emerald-600'
                               }`} title={`BHYT: ${patient.insuranceLevel}`} />
                             )}
-                            {viewMode !== 'PATIENT' ? (patient?.name || 'Không yêu cầu BN') : staffMember?.name}
+                            {viewMode !== 'PATIENT' ? (patient?.name || 'Không yêu cầu BN') : (isLabBlock ? (procedure?.name || 'Lịch trình đã xóa') : (staffMember?.name || 'Chờ phân KTV'))}
                             {patient?.note && (
                               <div className="group/note relative">
                                 <Plus size={10} className="text-amber-500 bg-amber-50 rounded-full border border-amber-200 cursor-help shrink-0" />
@@ -2128,8 +2137,8 @@ export const Timeline: React.FC<TimelineProps> = ({
                             {viewMode === 'STAFF' && appt.assistant2Id === row.originalId && <span className="ml-1 text-[9px] bg-white/30 px-1 rounded">Phụ 2</span>}
                          </div>
                          <div className={`text-[10px] font-medium truncate flex items-center gap-1 ${hasConflict || isOutside ? 'text-white/80' : 'text-slate-500'}`}>
-                            <Zap size={10} />{viewMode !== 'PROCEDURE' ? (procedure?.name || 'Lịch trình đã xóa') : staffMember?.name}
-                            {viewMode !== 'STAFF' && (appt.assistant1Id || appt.assistant2Id) && row.role === 'ALL' && (
+                            <Zap size={10} />{isLabBlock ? `${minutesToTimeString(blockStartMin)} - ${minutesToTimeString(blockEndMin)}` : (viewMode !== 'PROCEDURE' ? (procedure?.name || 'Lịch trình đã xóa') : (staffMember?.name || 'Chờ phân KTV'))}
+                            {!isLabBlock && viewMode !== 'STAFF' && (appt.assistant1Id || appt.assistant2Id) && row.role === 'ALL' && (
                                 <span className="ml-1 text-[9px] opacity-70">
                                     (Phụ: {[
                                         staff.find(s => s.id === appt.assistant1Id)?.name,

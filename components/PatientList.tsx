@@ -1882,10 +1882,14 @@ export const PatientList: React.FC<PatientListProps> = ({
                           </div>
                         )}
 
-                        {/* Nút bấm + Gửi khám chuyên khoa / + Gửi thêm */}
+                        {/* Nút bấm + Gửi khám chuyên khoa (bỏ PHCN, Xét nghiệm, CĐHA — tự đồng bộ qua Extension) */}
                         {p.status === 'TREATING' && p.admittedByDeptId === currentDept.id && (() => {
                           const unreferredSpecialties = referralSpecialties.filter(
-                            s => !p.referrals?.some(r => r.specialty === s.id && r.status !== 'FINISHED')
+                            s =>
+                              s.id !== 'dept_phcn' &&
+                              s.id !== 'dept_xetnghiem' &&
+                              s.id !== 'dept_cdha' &&
+                              !p.referrals?.some(r => r.specialty === s.id && r.status !== 'FINISHED')
                           );
 
                           if (unreferredSpecialties.length === 0) return null;

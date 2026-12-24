@@ -1,5 +1,5 @@
 
-import { Appointment, AttendanceRecord, AttendanceStatus, Staff, Procedure, Patient, ConflictDetail, DepartmentType } from '../types';
+import { Appointment, AppointmentStatus, AttendanceRecord, AttendanceStatus, Staff, Procedure, Patient, ConflictDetail, DepartmentType } from '../types';
 import { BUSINESS_HOURS, OFFICE_SHIFTS, DEPARTMENTS } from '../constants';
 
 const timeStringToMinutesCache = new Map<string, number>();
@@ -492,8 +492,17 @@ export const checkConflict = (
     conflictDetails.push({ message: `Thực hiện lịch trình ngoài giờ hành chính (7:30-11:30 hoặc 13:30-17:30).`, level: 2 });
   }
 
+  const isUnassignedSupportPending = (() => {
+    if (staffId && staffId !== 'temp') return false;
+    const targetDeptId = currentProc?.deptId || newApptData?.deptId || '';
+    if (targetDeptId === 'dept_xetnghiem') return true;
+    const status = newApptData?.status;
+    if (status && status !== AppointmentStatus.PENDING) return false;
+    return targetDeptId === 'dept_cdha' || targetDeptId === 'dept_phcn';
+  })();
+
   if (!staffId || staffId === 'temp') {
-    if (!staffId) {
+    if (!staffId && !isUnassignedSupportPending) {
       conflictDetails.push({ message: `Chưa chọn người thực hiện.`, level: 1 });
     }
   } else if (staff) {
@@ -536,11 +545,13 @@ export const checkConflict = (
       ? newApptData.needsAssistant2 
       : (asst2EndVal > 0);
 
-    if (hasAsst1Config && !assistant1Id) {
-      conflictDetails.push({ message: `Chưa chọn người phụ 1 cho lịch trình này.`, level: 1 });
-    }
-    if (hasAsst2Config && !assistant2Id && !allowSame) {
-      conflictDetails.push({ message: `Chưa chọn người phụ 2 cho lịch trình này.`, level: 1 });
+    if (!isUnassignedSupportPending) {
+      if (hasAsst1Config && !assistant1Id) {
+        conflictDetails.push({ message: `Chưa chọn người phụ 1 cho lịch trình này.`, level: 1 });
+      }
+      if (hasAsst2Config && !assistant2Id && !allowSame) {
+        conflictDetails.push({ message: `Chưa chọn người phụ 2 cho lịch trình này.`, level: 1 });
+      }
     }
 
     if (!allowSame && assistant1Id && assistant2Id && assistant1Id === assistant2Id) {

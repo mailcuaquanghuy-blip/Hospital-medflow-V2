@@ -204,7 +204,7 @@ export const ExtensionApiModal: React.FC<ExtensionApiModalProps> = ({
   } | null>(null);
 
   const [activeDocTab, setActiveDocTab] = useState<'tester' | 'endpoints' | 'extension'>('tester');
-  const [copiedSnippet, setCopiedSnippet] = useState<'manifest' | 'background' | 'curl_read' | 'curl_write' | null>(null);
+  const [copiedSnippet, setCopiedSnippet] = useState<'manifest' | 'background' | 'curl_read' | 'curl_write' | 'curl_orders_sync' | null>(null);
 
   const isAdmin = currentUser?.role === UserRole.ADMIN;
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-medflow-url';
@@ -514,7 +514,7 @@ export const ExtensionApiModal: React.FC<ExtensionApiModalProps> = ({
     } catch {}
   };
 
-  const copySnippet = async (text: string, tag: 'manifest' | 'background' | 'curl_read' | 'curl_write') => {
+  const copySnippet = async (text: string, tag: 'manifest' | 'background' | 'curl_read' | 'curl_write' | 'curl_orders_sync') => {
     await copyRawText(text, () => {
       setCopiedSnippet(tag);
       setTimeout(() => setCopiedSnippet(null), 2000);
@@ -632,6 +632,29 @@ const syncProceduresBatch = (operations) =>
   callMedflowApi("/procedures/sync", {
     method: "POST",
     body: { operations }
+  });
+
+// 7. Đồng bộ 1 nút tổng: Giờ chỉ định bác sĩ + XN / CĐHA / PHCN
+// - XN / CĐHA / PHCN tự tạo ngầm phiếu gửi khám & nhảy thẳng thành lịch chờ chưa phân KTV
+// - An toàn khi bấm lại nhiều lần (chống trùng theo hisOrderId hoặc bệnh nhân + thủ thuật + ngày)
+const syncAllHisOrders = ({
+  workingDeptId,
+  workingDeptName,
+  workingDate,
+  orders,
+  updateExistingTime = true,
+  apiKey = null
+}) =>
+  callMedflowApi("/orders/sync", {
+    method: "POST",
+    apiKey,
+    body: {
+      workingDeptId,
+      workingDeptName,
+      workingDate,
+      updateExistingTime,
+      orders
+    }
   });`,
     [apiBaseUrl]
   );
@@ -651,6 +674,28 @@ const syncProceduresBatch = (operations) =>
   -H "Content-Type: application/json" \\
   -d '{"startTime":"08:30","endTime":"09:00","notes":"Đồng bộ từ HIS"}'`,
     [apiBaseUrl]
+  );
+
+  const curlOrdersSyncSnippet = useMemo(
+    () =>
+      `curl -X POST "${apiBaseUrl}/orders/sync" \\
+  -H "X-API-Key: <API_CHINH_SUA_KHOA_HOAC_ADMIN>" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "workingDeptId": "${currentDeptId || 'dept_noitonghop'}",
+    "workingDate": "${activeDate || '2026-12-07'}",
+    "updateExistingTime": true,
+    "orders": [
+      {
+        "hisOrderId": "HIS-20261207-001",
+        "patientCode": "BN000123",
+        "procedureName": "Tổng phân tích tế bào máu ngoại vi",
+        "orderTime": "07:45",
+        "doctorName": "BS. Nguyễn Văn A"
+      }
+    ]
+  }'`,
+    [apiBaseUrl, activeDate, currentDeptId]
   );
 
   const renderWriteKeyCard = (item: WriteKeyItem, isMasterAdmin = false) => {
@@ -1378,6 +1423,20 @@ const syncProceduresBatch = (operations) =>
                         Nhóm API Chỉnh sửa 2 chiều (Yêu cầu khóa chỉnh sửa khoa hoặc Admin)
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="p-3.5 border border-emerald-300 bg-emerald-50/50 rounded-2xl space-y-1 sm:col-span-2">
+                          <div className="font-mono font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                            <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px]">POST</span>
+                            <span>/api/ext/orders/sync</span>
+                            <span className="text-[10px] font-sans font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-lg">
+                              Đồng bộ 1 nút tổng HIS
+                            </span>
+                          </div>
+                          <p className="text-slate-600">
+                            Nhận <span className="font-mono">{'{ workingDeptId, workingDeptName, workingDate, updateExistingTime, orders[] }'}</span> (tối đa 200 chỉ định/lần).
+                            Tự động tạo ngầm phiếu gửi khám và đẩy chỉ định <strong>Xét nghiệm</strong>, <strong>CĐHA</strong>, <strong>PHCN</strong> sang đúng khoa ở trạng thái <strong>Chờ phân KTV</strong> (không gán sẵn KTV), giữ nguyên KTV/máy nếu đã phân trước đó.
+                            Chống trùng theo <span className="font-mono">hisOrderId</span> hoặc bệnh nhân + thủ thuật + ngày.
+                          </p>
+                        </div>
                         <div className="p-3.5 border border-sky-200 bg-sky-50/40 rounded-2xl space-y-1">
                           <div className="font-mono font-bold text-slate-900">
                             <span className="inline-block px-1.5 py-0.5 rounded bg-sky-600 text-white mr-1.5 text-[10px]">POST</span>
@@ -1472,6 +1531,23 @@ const syncProceduresBatch = (operations) =>
                       </div>
                       <pre className="p-3 bg-slate-900 text-slate-100 font-mono text-[11px] overflow-x-auto">
                         {curlWriteSnippet}
+                      </pre>
+                    </div>
+
+                    <div className="border border-emerald-200 rounded-2xl overflow-hidden">
+                      <div className="px-4 py-2 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between">
+                        <span className="font-bold text-emerald-900">Ví dụ cURL đồng bộ 1 nút tổng (/orders/sync)</span>
+                        <button
+                          type="button"
+                          onClick={() => void copySnippet(curlOrdersSyncSnippet, 'curl_orders_sync')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-emerald-200 rounded-lg text-[11px] font-bold cursor-pointer"
+                        >
+                          {copiedSnippet === 'curl_orders_sync' ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                          <span>{copiedSnippet === 'curl_orders_sync' ? 'Đã copy' : 'Copy'}</span>
+                        </button>
+                      </div>
+                      <pre className="p-3 bg-slate-900 text-slate-100 font-mono text-[11px] overflow-x-auto">
+                        {curlOrdersSyncSnippet}
                       </pre>
                     </div>
                   </div>
