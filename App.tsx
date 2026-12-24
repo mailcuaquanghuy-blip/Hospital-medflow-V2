@@ -3516,6 +3516,7 @@ const App: React.FC = () => {
 
          {activeTab === 'SCHEDULING' && currentDept && (
           <PatientScheduling 
+            key={currentDept.id}
             patients={patients} 
             currentDept={currentDept} 
             appointments={appointments} 

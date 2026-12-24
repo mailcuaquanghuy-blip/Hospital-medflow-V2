@@ -207,6 +207,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
 
   const [showConflictedOnly, setShowConflictedOnly] = useState<boolean>(() => sessionStorage.getItem(`medflow_sched_conflict_${deptKey}`) === 'true');
   const [showUnassignedKtvOnly, setShowUnassignedKtvOnly] = useState<boolean>(false);
+  const [showHasSpecialtyOnly, setShowHasSpecialtyOnly] = useState<boolean>(false);
   const [filterAdmissionDate, setFilterAdmissionDate] = useState<string>(() => sessionStorage.getItem(`medflow_sched_admDate_${deptKey}`) || '');
   const [showDischarged, setShowDischarged] = useState<string>(() => sessionStorage.getItem(`medflow_sched_discharged_${deptKey}`) || 'ALL');
   const [isFilterMenuOpen, setIsFilterMenuOpen] = useState(false);
@@ -588,6 +589,21 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
     return waiting;
   }, [activeApptsToday]);
 
+  const patientIdsWithSpecialty = useMemo(() => {
+    const ids = new Set<string>();
+    if (isSupportDept) return ids;
+    activeApptsToday.forEach(a => {
+      if (a.isDeleted) return;
+      const pr = procedures.find(p => p.id === a.procedureId);
+      const pDeptId = pr?.deptId || a.deptId;
+      const pDept = DEPARTMENTS.find(d => d.id === pDeptId);
+      if (pDeptId !== currentDept.id && pDept?.type === DepartmentType.SUPPORT) {
+        ids.add(a.patientId);
+      }
+    });
+    return ids;
+  }, [activeApptsToday, procedures, currentDept.id, isSupportDept]);
+
   const filteredPatients = visiblePatients.filter(p => {
     const term = searchTerm.trim().toLowerCase();
     const matchesSearch = !term || 
@@ -608,13 +624,14 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
     const hasConflictAppt = patientIdsWithIssues.has(p.id);
     const matchesConflict = !showConflictedOnly || hasConflictAppt;
     const matchesUnassignedKtv = currentDept.id === 'dept_xetnghiem' || !showUnassignedKtvOnly || patientIdsUnassignedKtv.has(p.id);
+    const matchesHasSpecialty = isSupportDept || !showHasSpecialtyOnly || patientIdsWithSpecialty.has(p.id);
     
     // Fix: Discharged patients should be visible if showDischarged is true, even if they are "scheduled"
     const isDischarged = p.status === 'DISCHARGED';
     
     const matchesModified = !filterModifiedOnly || deviations.some(d => d.patientId === p.id && d.date === currentDate);
     
-    return matchesSearch && matchesDept && matchesAdmissionDate && matchesProcedure && matchesNoProcedure && matchesStaff && matchesBedType && matchesConflict && matchesUnassignedKtv && matchesModified;
+    return matchesSearch && matchesDept && matchesAdmissionDate && matchesProcedure && matchesNoProcedure && matchesStaff && matchesBedType && matchesConflict && matchesUnassignedKtv && matchesHasSpecialty && matchesModified;
   }).sort((a, b) => {
     // Prioritize patients admitted by current department
     const aIsCurrent = a.admittedByDeptId === currentDept.id;
@@ -664,6 +681,10 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
   const unassignedKtvCount = useMemo(() => {
     return visiblePatients.filter(p => patientIdsUnassignedKtv.has(p.id)).length;
   }, [visiblePatients, patientIdsUnassignedKtv]);
+
+  const hasSpecialtyCount = useMemo(() => {
+    return visiblePatients.filter(p => patientIdsWithSpecialty.has(p.id)).length;
+  }, [visiblePatients, patientIdsWithSpecialty]);
 
   const getPatientAppointmentsForDate = (patientId: string) => {
     const raw = patientApptsMap.get(patientId) || [];
@@ -791,9 +812,10 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
         const startMin = timeStringToMinutes(earliestAppt.startTime);
         const leftPosition = (startMin - patientTimeRange.start * 60) * pixelsPerMinute;
         
-        // Scroll to the position with a slight offset padding (e.g., 100px) so it's not cut off on the left
+        // Scroll directly to the earliest appointment (reset top to 0 when switching dept/patient)
         timelineContainerRef.current.scrollTo({
           left: Math.max(0, leftPosition - 100),
+          top: 0,
           behavior: 'smooth'
         });
       } else {
@@ -801,11 +823,12 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
         const leftPosition = (8 * 60) * pixelsPerMinute;
         timelineContainerRef.current.scrollTo({
           left: Math.max(0, leftPosition - 100),
+          top: 0,
           behavior: 'smooth'
         });
       }
     }
-  }, [selectedPatientId, currentDate, earliestApptStartTime, patientTimeRange.start, pixelsPerMinute]);
+  }, [selectedPatientId, currentDept.id, currentDate, earliestApptStartTime, patientTimeRange.start, pixelsPerMinute]);
 
   const templateDifferences = useMemo(() => {
     const differences: { templateId: string; templateName: string, appointments: Appointment[], mismatch: boolean }[] = [];
@@ -2078,6 +2101,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                         setShowNoProcedureOnly(!showNoProcedureOnly);
                         setShowConflictedOnly(false);
                         setShowUnassignedKtvOnly(false);
+                        setShowHasSpecialtyOnly(false);
                       }}
                       className={`flex-1 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border flex items-center justify-center gap-1.5 ${
                         showNoProcedureOnly
@@ -2092,6 +2116,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                         setShowConflictedOnly(!showConflictedOnly);
                         setShowNoProcedureOnly(false);
                         setShowUnassignedKtvOnly(false);
+                        setShowHasSpecialtyOnly(false);
                       }}
                       className={`flex-1 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border flex items-center justify-center gap-1.5 ${
                         showConflictedOnly
@@ -2101,12 +2126,30 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                     >
                       Bị trùng/Lỗi ({issueCount})
                     </button>
+                    {!isSupportDept && hasSpecialtyCount > 0 && (
+                      <button
+                        onClick={() => {
+                          setShowHasSpecialtyOnly(!showHasSpecialtyOnly);
+                          setShowNoProcedureOnly(false);
+                          setShowConflictedOnly(false);
+                          setShowUnassignedKtvOnly(false);
+                        }}
+                        className={`w-full py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border flex items-center justify-center gap-1.5 cursor-pointer ${
+                          showHasSpecialtyOnly
+                            ? 'bg-teal-600 text-white border-teal-600 shadow-sm shadow-teal-100'
+                            : 'bg-teal-50/70 text-teal-800 border-teal-200 hover:bg-teal-50'
+                        }`}
+                      >
+                        Có chuyên khoa ({hasSpecialtyCount})
+                      </button>
+                    )}
                     {isSupportDept && currentDept.id !== 'dept_xetnghiem' && (
                       <button
                         onClick={() => {
                           setShowUnassignedKtvOnly(!showUnassignedKtvOnly);
                           setShowNoProcedureOnly(false);
                           setShowConflictedOnly(false);
+                          setShowHasSpecialtyOnly(false);
                         }}
                         className={`w-full py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border flex items-center justify-center gap-1.5 ${
                           showUnassignedKtvOnly
