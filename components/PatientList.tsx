@@ -1843,10 +1843,23 @@ export const PatientList: React.FC<PatientListProps> = ({
                               const badgeBg = spec?.badgeColor || 'bg-blue-50 text-blue-700 border-blue-200';
                               const dateTimeStr = formatReferralDateTime(ref);
 
+                              const specAppts = appointments
+                                .filter(a => {
+                                  if (a.patientId !== p.id || a.date !== activeDate || a.isDeleted) return false;
+                                  const pr = procedures.find(x => x.id === a.procedureId);
+                                  return (pr?.deptId || a.deptId) === ref.specialty;
+                                })
+                                .sort((a, b) => (a.startTime || '').localeCompare(b.startTime || ''));
+                              const fallbackProcs = specAppts.length === 0 && Array.isArray(ref.procedureIds)
+                                ? ref.procedureIds
+                                    .map(pid => procedures.find(x => x.id === pid))
+                                    .filter(Boolean)
+                                : [];
+
                               return (
                                 <div 
                                   key={rIdx} 
-                                  className={`flex flex-col px-3 py-1.5 rounded-xl border shadow-xs text-left transition-all ${badgeBg} ${ref.status === 'FINISHED' ? 'opacity-70' : ''}`}
+                                  className={`flex flex-col px-3 py-1.5 rounded-xl border shadow-xs text-left transition-all max-w-[260px] ${badgeBg} ${ref.status === 'FINISHED' ? 'opacity-70' : ''}`}
                                 >
                                   <div className="flex items-center justify-between gap-2.5">
                                     <span className="flex items-center gap-1.5 font-black text-xs uppercase tracking-wide">
@@ -1876,6 +1889,28 @@ export const PatientList: React.FC<PatientListProps> = ({
                                     <Clock size={11} className="text-slate-400 shrink-0" />
                                     <span>{dateTimeStr}</span>
                                   </div>
+                                  {specAppts.length > 0 && (
+                                    <div className="mt-1.5 pt-1 border-t border-black/10 flex flex-col gap-0.5">
+                                      {specAppts.map(sa => {
+                                        const pr = procedures.find(x => x.id === sa.procedureId);
+                                        return (
+                                          <div key={sa.id} className="text-[11px] font-semibold text-slate-700 flex items-center gap-1.5 truncate">
+                                            <span className="font-mono font-bold text-[10px] text-slate-500 shrink-0">{sa.startTime}</span>
+                                            <span className="truncate">{pr?.name || 'Thủ thuật'}</span>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                  {specAppts.length === 0 && fallbackProcs.length > 0 && (
+                                    <div className="mt-1.5 pt-1 border-t border-black/10 flex flex-wrap gap-1">
+                                      {fallbackProcs.map((pr: any) => (
+                                        <span key={pr.id} className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/70 text-slate-700 truncate max-w-[180px]">
+                                          {pr.name}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })}

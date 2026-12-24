@@ -1694,8 +1694,13 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
     return labels;
   };
 
-  const getBarColor = (index: number, status: string, hasWarning: boolean, hasConflict: boolean, isIndependent: boolean = false, isCurrentDept: boolean = true) => {
-      if (!isCurrentDept) return 'bg-slate-50 border-slate-250 text-slate-400 opacity-40 grayscale-[0.5]';
+  const getBarColor = (index: number, status: string, hasWarning: boolean, hasConflict: boolean, isIndependent: boolean = false, isCurrentDept: boolean = true, isCrossDeptSupport: boolean = false) => {
+      if (!isCurrentDept) {
+        if (isCrossDeptSupport) {
+          return 'bg-teal-50 border-teal-300/80 text-teal-900 font-extrabold shadow-sm shadow-teal-100/30';
+        }
+        return 'bg-slate-50 border-slate-250 text-slate-400 opacity-40 grayscale-[0.5]';
+      }
       const opacity = isIndependent ? 'opacity-60' : '';
       if (hasConflict) return `bg-rose-500 border-rose-600 text-white animate-blink shadow-[0_0_15px_rgba(244,63,94,0.55)] font-extrabold ${isIndependent ? 'opacity-70' : ''}`;
       if (hasWarning) return `bg-amber-500 border-amber-600 text-white shadow-[0_0_15px_rgba(245,158,11,0.55)] font-extrabold ${opacity}`;
@@ -2248,10 +2253,37 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                       return uniqueAppts.map(a => {
                                       const proc = procedures.find(pr => pr.id === a.procedureId);
                                       const procedureDeptId = proc?.deptId || a.deptId;
+                                      const procDept = DEPARTMENTS.find(d => d.id === procedureDeptId);
                                       const isCurrentDeptProc = procedureDeptId === currentDept.id;
+                                      const isSupportOverlayProc = !isCurrentDeptProc && !isSupportDept && procDept?.type === DepartmentType.SUPPORT;
+                                      const tooltipLabel = `${proc?.name || 'Lịch trình đã xóa'}${procDept ? ` — ${procDept.name}` : ''}${a.startTime ? ` (${a.startTime})` : ''}`;
                                       return (proc) ? (
-                                          <div key={a.id} className={`p-1 rounded-lg shadow-sm border relative flex items-center justify-center ${isCurrentDeptProc ? 'bg-white border-slate-200' : 'bg-slate-50 border-slate-100 opacity-40 grayscale'}`} title={proc?.name || 'Lịch trình đã xóa'}>
-                                              <div className={`w-6 h-6 rounded flex items-center justify-center text-[12px] font-black ${isCurrentDeptProc ? 'bg-primary/10 text-primary' : 'bg-slate-100 text-slate-400'}`}>{getAbbreviation(proc?.name || '??')}</div>
+                                          <div
+                                            key={a.id}
+                                            className={`p-1 rounded-lg shadow-sm border relative flex items-center justify-center ${
+                                              isCurrentDeptProc
+                                                ? 'bg-white border-slate-200'
+                                                : isSupportOverlayProc
+                                                ? (!a.staffId && procedureDeptId !== 'dept_xetnghiem'
+                                                    ? 'bg-amber-50 border-amber-300 border-dashed'
+                                                    : 'bg-teal-50 border-teal-200')
+                                                : 'bg-slate-50 border-slate-100 opacity-40 grayscale'
+                                            }`}
+                                            title={tooltipLabel}
+                                          >
+                                              <div
+                                                className={`w-6 h-6 rounded flex items-center justify-center text-[12px] font-black ${
+                                                  isCurrentDeptProc
+                                                    ? 'bg-primary/10 text-primary'
+                                                    : isSupportOverlayProc
+                                                    ? (!a.staffId && procedureDeptId !== 'dept_xetnghiem'
+                                                        ? 'bg-amber-100/70 text-amber-800'
+                                                        : 'bg-teal-100/70 text-teal-800')
+                                                    : 'bg-slate-100 text-slate-400'
+                                                }`}
+                                              >
+                                                {getAbbreviation(proc?.name || '??')}
+                                              </div>
                                               {a.machineShiftId && (
                                                   <div className="absolute -top-1 -right-1 bg-blue-500 text-white rounded-full p-0.5 shadow-[0_0_5px_rgba(59,130,246,0.5)] border border-white">
                                                       <Link size={8} strokeWidth={3} />
@@ -2519,6 +2551,62 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
             </div>
             
             <div className="flex-1 flex flex-col overflow-hidden bg-slate-50/20">
+                {!isSupportDept && (() => {
+                  const specialtyAppts = patientAppointmentsWithRow.filter(a => {
+                    const pr = procedures.find(p => p.id === a.procedureId);
+                    const pDeptId = pr?.deptId || a.deptId;
+                    const pDept = DEPARTMENTS.find(d => d.id === pDeptId);
+                    return pDeptId !== currentDept.id && pDept?.type === DepartmentType.SUPPORT;
+                  });
+                  if (specialtyAppts.length === 0) return null;
+                  return (
+                    <div className="px-4 py-2 bg-teal-50/50 border-b border-teal-200/70 flex items-center gap-2 overflow-x-auto shrink-0">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-teal-800 whitespace-nowrap shrink-0">
+                        Chuyên khoa ({specialtyAppts.length}):
+                      </span>
+                      {specialtyAppts.map(sa => {
+                        const pr = procedures.find(p => p.id === sa.procedureId);
+                        const pDeptId = pr?.deptId || sa.deptId;
+                        const deptShort =
+                          pDeptId === 'dept_phcn' ? 'PHCN' :
+                          pDeptId === 'dept_cdha' ? 'CĐHA' :
+                          pDeptId === 'dept_xetnghiem' ? 'XN' :
+                          pDeptId === 'dept_duoc' ? 'Dược' :
+                          (DEPARTMENTS.find(d => d.id === pDeptId)?.name || 'CK');
+                        const isWaitingKtv = pDeptId !== 'dept_xetnghiem' && !sa.staffId && sa.status === 'PENDING';
+                        return (
+                          <button
+                            key={sa.id}
+                            type="button"
+                            onClick={() => {
+                              if (!timelineContainerRef.current) return;
+                              const sMin = timeStringToMinutes(sa.startTime);
+                              const targetLeft = Math.max(0, (sMin - patientTimeRange.start * 60) * pixelsPerMinute - 80);
+                              const targetTop = Math.max(0, sa.rowIndex * 190 - 20);
+                              timelineContainerRef.current.scrollTo({
+                                left: targetLeft,
+                                top: targetTop,
+                                behavior: 'smooth'
+                              });
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-bold border whitespace-nowrap shrink-0 cursor-pointer transition-all hover:shadow-xs active:scale-95 ${
+                              isWaitingKtv
+                                ? 'bg-amber-50 text-amber-800 border-amber-300 border-dashed hover:bg-amber-100/70'
+                                : 'bg-white text-teal-900 border-teal-200 hover:bg-teal-50'
+                            }`}
+                            title="Nhấp để cuộn tới thẻ thủ thuật trên lịch"
+                          >
+                            <span className={`font-black text-[10px] uppercase px-1.5 py-0.5 rounded ${isWaitingKtv ? 'bg-amber-100 text-amber-900' : 'bg-teal-100 text-teal-800'}`}>
+                              {deptShort}
+                            </span>
+                            <span className="font-mono text-[11px] font-extrabold">{sa.startTime}</span>
+                            <span className="max-w-[180px] truncate">{pr?.name || 'Thủ thuật'}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
                 {/* Unified Timeline & Detail View */}
                 <div className="flex-1 relative overflow-hidden flex flex-col">
                     <div ref={timelineContainerRef} className="flex-1 overflow-auto relative scrollbar-thin">
@@ -2548,21 +2636,24 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                     const restMinutes = proc?.restMinutes || 0;
                                     const restWidth = restMinutes * pixelsPerMinute;
                                     const top = appt.rowIndex * 190 + 20;
+                                    const procDeptId = proc?.deptId || appt.deptId;
+                                    const procDept = DEPARTMENTS.find(d => d.id === procDeptId);
+                                    const isCrossDeptSupport = !isSupportDept && procDeptId !== currentDept.id && procDept?.type === DepartmentType.SUPPORT;
                                     const canEdit = canEditCurrentDept && (currentUser.role === UserRole.ADMIN || (currentUser.editableDeptIds && currentUser.editableDeptIds.includes(appt.deptId)));
                                     const isAuthorizedCard = canEdit;
-                                    const isLabAppt = (proc?.deptId || appt.deptId) === 'dept_xetnghiem';
+                                    const isLabAppt = procDeptId === 'dept_xetnghiem';
                                     
                                     return (
                                         <div key={appt.id} className="absolute flex items-start gap-3.5" style={{ top, left, zIndex: isDragging ? 50 : 20 }}>
                                             {/* Card Container */}
                                             <div className="relative shrink-0">
                                                 <div 
-                                                    className={`rounded-2xl border-2 shadow-lg flex flex-col overflow-hidden transition-all bg-white ${isDragging ? 'cursor-grabbing scale-105 shadow-2xl ring-4 ring-primary/20' : 'cursor-pointer hover:shadow-xl hover:-translate-y-0.5'} ${hasConflict ? 'border-rose-500 ring-rose-500/10' : hasWarning ? 'border-amber-500 ring-amber-500/10' : (!isLabAppt && !staffMember && appt.status === 'PENDING' ? 'border-dashed border-amber-400 bg-amber-50/20' : (appt.deptId === currentDept.id ? 'border-sky-500 shadow-sky-100/50' : (isAuthorizedCard ? 'border-sky-300 opacity-95' : 'border-slate-200 opacity-40 grayscale blur-[0.7px] pointer-events-none')))}`} 
+                                                    className={`rounded-2xl border-2 shadow-lg flex flex-col overflow-hidden transition-all bg-white ${isDragging ? 'cursor-grabbing scale-105 shadow-2xl ring-4 ring-primary/20' : (isAuthorizedCard ? 'cursor-pointer hover:shadow-xl hover:-translate-y-0.5' : 'cursor-default')} ${hasConflict ? 'border-rose-500 ring-rose-500/10' : hasWarning ? 'border-amber-500 ring-amber-500/10' : (!isLabAppt && !staffMember && appt.status === 'PENDING' ? 'border-dashed border-amber-400 bg-amber-50/20' : (appt.deptId === currentDept.id ? 'border-sky-500 shadow-sky-100/50' : (isCrossDeptSupport ? 'border-teal-300 shadow-teal-100/40' : (isAuthorizedCard ? 'border-sky-300 opacity-95' : 'border-slate-200 opacity-40 grayscale blur-[0.7px] pointer-events-none'))))}`} 
                                                     style={{ width: cardWidth, height: cardHeight }} 
                                                     onClick={() => !isReferralFinished && isAuthorizedCard && onBookAppointment(selectedPatient.id, appt)} 
                                                     onMouseDown={(e) => !isReferralFinished && isAuthorizedCard && handleDragStart(e, appt)}
                                                 >
-                                                    <div className={`px-3 py-1.5 flex items-center justify-between border-b ${getBarColor(idx, appt.status, hasWarning, hasConflict, proc?.isIndependent, appt.deptId === currentDept.id)}`}>
+                                                    <div className={`px-3 py-1.5 flex items-center justify-between border-b ${getBarColor(idx, appt.status, hasWarning, hasConflict, proc?.isIndependent, appt.deptId === currentDept.id, isCrossDeptSupport)}`}>
                                                        <div className="flex items-center gap-2 overflow-hidden mr-1">
                                                           <span className="font-black text-sm uppercase tracking-tighter shrink-0">{appt.startTime} - {appt.endTime}</span>
                                                           <div className="w-px h-3.5 bg-white/30" />
