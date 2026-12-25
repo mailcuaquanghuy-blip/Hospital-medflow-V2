@@ -566,18 +566,42 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
     return conflicts;
   }, [activeApptsToday, staff, procedures, attendanceRecords, patients]);
 
+  const procedureDeptById = useMemo(() => {
+    const map = new Map<string, string>();
+    procedures.forEach(p => {
+      if (p.deptId) map.set(p.id, p.deptId);
+    });
+    return map;
+  }, [procedures]);
+
+  const patientIdsWithCurrentDeptAppts = useMemo(() => {
+    const ids = new Set<string>();
+    activeApptsToday.forEach(a => {
+      if (a.isDeleted) return;
+      const procDeptId = procedureDeptById.get(a.procedureId) || a.deptId;
+      if (procDeptId === currentDept.id) {
+        ids.add(a.patientId);
+      }
+    });
+    return ids;
+  }, [activeApptsToday, procedureDeptById, currentDept.id]);
+
   const patientIdsWithIssues = useMemo(() => {
     const issuePatients = new Set<string>();
     activeApptsToday.forEach(a => {
-      const hasConflict = allDynamicConflicts.has(a.id) && allDynamicConflicts.get(a.id)!.some(c => c.level === 1);
-      const hasWarning = allDynamicConflicts.has(a.id) && allDynamicConflicts.get(a.id)!.some(c => c.level === 2);
+      if (a.isDeleted) return;
+      const procDeptId = procedureDeptById.get(a.procedureId) || a.deptId;
+      if (procDeptId !== currentDept.id) return;
+      const details = allDynamicConflicts.get(a.id);
+      const hasConflict = Boolean(details && details.some(c => c.level === 1));
+      const hasWarning = Boolean(details && details.some(c => c.level === 2));
 
       if (hasConflict || hasWarning) {
         issuePatients.add(a.patientId);
       }
     });
     return issuePatients;
-  }, [activeApptsToday, allDynamicConflicts]);
+  }, [activeApptsToday, allDynamicConflicts, procedureDeptById, currentDept.id]);
 
   const patientIdsUnassignedKtv = useMemo(() => {
     const waiting = new Set<string>();
@@ -617,7 +641,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
     
     const patientAppts = patientApptsMap.get(p.id) || [];
     const matchesProcedure = procedureFilter === 'ALL' || patientAppts.some(a => a.procedureId === procedureFilter);
-    const matchesNoProcedure = !showNoProcedureOnly || patientAppts.length === 0;
+    const matchesNoProcedure = !showNoProcedureOnly || !patientIdsWithCurrentDeptAppts.has(p.id);
     const matchesStaff = staffFilter === 'ALL' || patientAppts.some(a => a.staffId === staffFilter || a.assistant1Id === staffFilter || a.assistant2Id === staffFilter);
     const matchesBedType = bedTypeFilters.length === 0 || bedTypeFilters.includes(p.bedType || 'Nội trú');
     
@@ -672,8 +696,8 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
   });
 
   const noProcedureCount = useMemo(() => {
-    return visiblePatients.filter(p => !appointments.some(a => a.patientId === p.id && a.date === currentDate)).length;
-  }, [visiblePatients, appointments, currentDate]);
+    return visiblePatients.filter(p => !patientIdsWithCurrentDeptAppts.has(p.id)).length;
+  }, [visiblePatients, patientIdsWithCurrentDeptAppts]);
 
   const issueCount = useMemo(() => {
     return visiblePatients.filter(p => patientIdsWithIssues.has(p.id)).length;
