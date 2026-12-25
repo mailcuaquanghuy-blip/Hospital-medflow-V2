@@ -2711,7 +2711,71 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
           return null;
         };
 
-        const matchProcedure = (item: any): any | null => {
+        const STANDARD_SUPPORT_CATALOG: Array<{
+          id: string;
+          name: string;
+          deptId: 'dept_xetnghiem' | 'dept_cdha';
+          durationMinutes: number;
+          keywords: string[];
+        }> = [
+          // Xét nghiệm
+          { id: 'pr_xn_nuoctieu', name: 'Nước tiểu', deptId: 'dept_xetnghiem', durationMinutes: 15, keywords: ['nuoc tieu'] },
+          { id: 'pr_xn_sinhhoa', name: 'Sinh hóa', deptId: 'dept_xetnghiem', durationMinutes: 15, keywords: ['sinh hoa', 'hoa sinh'] },
+          { id: 'pr_xn_huyethoc', name: 'Huyết học', deptId: 'dept_xetnghiem', durationMinutes: 15, keywords: ['huyet hoc', 'tong phan tich te bao mau'] },
+          { id: 'pr_xn_dongmau', name: 'Đông máu', deptId: 'dept_xetnghiem', durationMinutes: 15, keywords: ['dong mau'] },
+          { id: 'pr_xn_visinh', name: 'Vi sinh', deptId: 'dept_xetnghiem', durationMinutes: 20, keywords: ['vi sinh', 'nuoi cay'] },
+          { id: 'pr_xn_miendich', name: 'Miễn dịch', deptId: 'dept_xetnghiem', durationMinutes: 20, keywords: ['mien dich'] },
+          { id: 'pr5', name: 'Xét nghiệm máu', deptId: 'dept_xetnghiem', durationMinutes: 15, keywords: ['xet nghiem mau'] },
+          // CĐHA
+          { id: 'pr_cdha_xquang', name: 'X-quang', deptId: 'dept_cdha', durationMinutes: 15, keywords: ['x-quang', 'x quang', 'xquang', 'chup x'] },
+          { id: 'pr_cdha_dientim', name: 'Điện tim', deptId: 'dept_cdha', durationMinutes: 15, keywords: ['dien tim', 'dien tam do', 'ecg'] },
+          { id: 'pr_cdha_ct', name: 'Chụp CT', deptId: 'dept_cdha', durationMinutes: 20, keywords: ['ct scanner', 'cat lop vi tinh', 'chup ct'] },
+          { id: 'pr_cdha_mri', name: 'Chụp MRI', deptId: 'dept_cdha', durationMinutes: 30, keywords: ['mri', 'cong huong tu'] },
+          { id: 'pr_cdha_noisoi', name: 'Nội soi', deptId: 'dept_cdha', durationMinutes: 25, keywords: ['noi soi'] },
+          { id: 'pr4', name: 'Siêu âm', deptId: 'dept_cdha', durationMinutes: 20, keywords: ['sieu am'] },
+        ];
+
+        const resolveHintedSupportDeptId = (item: any): 'dept_xetnghiem' | 'dept_cdha' | null => {
+          const hint = sanitizeSafeIdentifier(
+            item?.targetDeptId ?? item?.performDeptId ?? item?.deptId ?? '',
+            64
+          );
+          if (hint === 'dept_xetnghiem' || hint === 'dept_cdha') return hint;
+          return null;
+        };
+
+        const ensureCatalogProcedure = async (spec: {
+          id: string;
+          name: string;
+          deptId: 'dept_xetnghiem' | 'dept_cdha';
+          durationMinutes: number;
+        }): Promise<any | null> => {
+          const normSpecName = normalizeViText(spec.name);
+          const already =
+            procById.get(spec.id) ||
+            procedures.find(p => p.deptId === spec.deptId && normalizeViText(p.name) === normSpecName);
+          if (already) return already;
+
+          const newProc: Record<string, any> = {
+            id: spec.id,
+            name: spec.name,
+            category: 'Lâm sàng',
+            durationMinutes: spec.durationMinutes,
+            mainBusyStart: 0,
+            mainBusyEnd: 0,
+            deptId: spec.deptId,
+          };
+          const { error: procErr } = await supabase
+            .from('procedures')
+            .upsert({ id: spec.id, data: newProc });
+          if (procErr) return null;
+
+          procedures.push(newProc);
+          procById.set(spec.id, newProc);
+          return newProc;
+        };
+
+        const matchProcedure = async (item: any): Promise<any | null> => {
           const prId = sanitizeSafeIdentifier(item?.procedureId, 80);
           if (prId && procById.has(prId)) return procById.get(prId);
 
@@ -2719,25 +2783,46 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
           const normName = normalizeViText(rawName);
           if (!normName) return null;
 
-          // Prefer exact match in workingDept or support auto-referral depts
+          const hintedSupportDept = resolveHintedSupportDeptId(item);
+
+          // 1. Exact match (prefer hinted support dept, then workingDept, then autoReferralDepts)
           const exactMatches = procedures.filter(p => normalizeViText(p.name) === normName);
           if (exactMatches.length === 1) return exactMatches[0];
           if (exactMatches.length > 1) {
             return (
+              (hintedSupportDept ? exactMatches.find(p => p.deptId === hintedSupportDept) : undefined) ||
               exactMatches.find(p => p.deptId === workingDept!.id) ||
               exactMatches.find(p => autoReferralDepts.has(p.deptId)) ||
               exactMatches[0]
             );
           }
 
-          // Safe partial match (only when unambiguous or scoped to dept/support)
+          // 2. Check standard XN / CĐHA catalog aliases (prevents e.g. "Siêu âm" matching PHCN's "Siêu âm điều trị")
+          const matchedStd = STANDARD_SUPPORT_CATALOG.find(spec => {
+            if (hintedSupportDept && spec.deptId !== hintedSupportDept) return false;
+            return spec.keywords.some(kw => normName.includes(kw));
+          });
+          if (matchedStd) {
+            // Avoid stealing PHCN's "Siêu âm điều trị" / "Siêu âm trị liệu"
+            const isPhcnUltrasound =
+              matchedStd.id === 'pr4' &&
+              !hintedSupportDept &&
+              (normName.includes('dieu tri') || normName.includes('tri lieu'));
+            if (!isPhcnUltrasound) {
+              const ensured = await ensureCatalogProcedure(matchedStd);
+              if (ensured) return ensured;
+            }
+          }
+
+          // 3. Safe partial match against existing catalog
           const partialMatches = procedures.filter(p => {
+            if (hintedSupportDept && p.deptId !== hintedSupportDept) return false;
             const pn = normalizeViText(p.name);
             return pn.length >= 4 && (normName.includes(pn) || pn.includes(normName));
           });
           if (partialMatches.length === 1) return partialMatches[0];
           if (partialMatches.length > 1) {
-            const sameDept = partialMatches.filter(p => p.deptId === workingDept!.id);
+            const sameDept = partialMatches.filter(p => p.deptId === (hintedSupportDept || workingDept!.id));
             if (sameDept.length === 1) return sameDept[0];
             // Pick longest matching catalog name for specificity
             partialMatches.sort((a, b) => normalizeViText(b.name).length - normalizeViText(a.name).length);
@@ -2745,6 +2830,20 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
               return partialMatches[0];
             }
           }
+
+          // 4. If Extension explicitly targeted dept_xetnghiem or dept_cdha, auto-create clean catalog item
+          if (hintedSupportDept && rawName.length >= 2) {
+            const cleanName = rawName.slice(0, 120);
+            const hash = crypto.createHash('sha1').update(`${hintedSupportDept}:${normName}`).digest('hex').slice(0, 10);
+            const prefix = hintedSupportDept === 'dept_xetnghiem' ? 'pr_xn_' : 'pr_cdha_';
+            return await ensureCatalogProcedure({
+              id: `${prefix}${hash}`,
+              name: cleanName,
+              deptId: hintedSupportDept,
+              durationMinutes: 15,
+            });
+          }
+
           return null;
         };
 
@@ -2858,7 +2957,7 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
             continue;
           }
 
-          const proc = matchProcedure(item);
+          const proc = await matchProcedure(item);
           if (!proc) {
             summary.skipped++;
             results.push({

@@ -49,7 +49,11 @@ export const MOCK_PROCEDURES: Procedure[] = [
   { id: 'pr_paraffin', name: 'Paraffin', category: 'Lâm sàng', durationMinutes: 20, mainBusyStart: 0, mainBusyEnd: 5, deptId: 'dept_phcn' },
   { id: 'pr_laser', name: 'Laser trị liệu', category: 'Lâm sàng', durationMinutes: 15, mainBusyStart: 0, mainBusyEnd: 5, requireMachine: true, availableMachines: ['LS-01'], deptId: 'dept_phcn' },
   { id: 'pr4', name: 'Siêu âm', category: 'Lâm sàng', durationMinutes: 20, mainBusyStart: 0, mainBusyEnd: 20, requireMachine: true, availableMachines: ['SA-01', 'SA-02'], deptId: 'dept_cdha' },
+  { id: 'pr_cdha_xquang', name: 'X-quang', category: 'Lâm sàng', durationMinutes: 15, mainBusyStart: 0, mainBusyEnd: 0, deptId: 'dept_cdha' },
+  { id: 'pr_cdha_dientim', name: 'Điện tim', category: 'Lâm sàng', durationMinutes: 15, mainBusyStart: 0, mainBusyEnd: 0, deptId: 'dept_cdha' },
   { id: 'pr5', name: 'Xét nghiệm máu', category: 'Lâm sàng', durationMinutes: 15, mainBusyStart: 0, mainBusyEnd: 15, deptId: 'dept_xetnghiem' },
+  { id: 'pr_xn_nuoctieu', name: 'Nước tiểu', category: 'Lâm sàng', durationMinutes: 15, mainBusyStart: 0, mainBusyEnd: 0, deptId: 'dept_xetnghiem' },
+  { id: 'pr_xn_sinhhoa', name: 'Sinh hóa', category: 'Lâm sàng', durationMinutes: 15, mainBusyStart: 0, mainBusyEnd: 0, deptId: 'dept_xetnghiem' },
   { id: 'pr6', name: 'Sắc thuốc', category: 'Lâm sàng', durationMinutes: 120, mainBusyStart: 0, mainBusyEnd: 0, isIndependent: true, deptId: 'dept_duoc' },
   
   // Các lịch trình của Khoa Lão (dept_lao)
