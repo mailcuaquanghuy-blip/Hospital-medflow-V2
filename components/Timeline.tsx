@@ -1734,9 +1734,12 @@ export const Timeline: React.FC<TimelineProps> = ({
                   ? 'group-hover:bg-slate-100/90' 
                   : (isBgHighlight ? 'group-hover:bg-rose-100/60' : 'group-hover:bg-slate-50');
                 
-                const isLabAppt = procedureDeptId === 'dept_xetnghiem';
-                const marqueeContent = isLabAppt
-                  ? `(${procedureName}) ${displayStartTime} - ${displayEndTime}${appt.assignedMachineId ? `, Máy: ${appt.assignedMachineId.replace(/-/g, '')}` : ''}`
+                const isTimeOnlySupportAppt =
+                  procedureDeptId === 'dept_xetnghiem' ||
+                  procedureDeptId === 'dept_phcn' ||
+                  procedureDeptId === 'dept_cdha';
+                const marqueeContent = isTimeOnlySupportAppt
+                  ? `(${procedureName}) ${displayStartTime} - ${displayEndTime}`
                   : `(${procedureName}) ${displayStartTime} - ${displayEndTime}, ${staffMember?.name || 'Chờ phân KTV'}${appt.assistant1Id ? `, Phụ 1: ${staff.find(s => s.id === appt.assistant1Id)?.name}` : ''}${appt.assistant2Id ? `, Phụ 2: ${staff.find(s => s.id === appt.assistant2Id)?.name}` : ''}${appt.assignedMachineId ? `, Máy: ${appt.assignedMachineId.replace(/-/g, '')}` : ''}`;
 
                 return (
@@ -1855,7 +1858,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                         </div>
                     </td>
                     <td className={`p-3 sticky left-[720px] ${stickyCellBg} ${stickyCellHover} z-20 border-r border-slate-100 text-slate-600 w-[200px] min-w-[200px] max-w-[200px]`}>
-                        {isLabAppt ? (
+                        {isTimeOnlySupportAppt ? (
                           <span className="text-xs text-slate-300 font-medium">—</span>
                         ) : (
                           <div className="flex flex-col gap-1.5">
@@ -1870,7 +1873,9 @@ export const Timeline: React.FC<TimelineProps> = ({
                         {displayStartTime} - {displayEndTime}
                     </td>
                     <td className={`p-3 text-center sticky left-[1030px] ${stickyCellBg} ${stickyCellHover} z-20 border-r border-slate-100 w-[110px] min-w-[110px] max-w-[110px] shadow-[2px_0_5px_rgba(0,0,0,0.05)]`}>
-                       {appt.assignedMachineId ? (
+                       {isTimeOnlySupportAppt ? (
+                         <span className="text-xs text-slate-300 font-medium">—</span>
+                       ) : appt.assignedMachineId ? (
                          <span className={`px-2.5 py-1 rounded text-xs font-bold border ${isDeleted ? 'bg-slate-100 text-slate-400 border-slate-200' : 'bg-indigo-50 text-indigo-700 border-indigo-100'}`}>
                             {appt.assignedMachineId.replace(/-/g, '')}
                          </span>
@@ -2097,7 +2102,11 @@ export const Timeline: React.FC<TimelineProps> = ({
                     const dynamicConflicts = !isDeleted ? (allDynamicConflicts.get(appt.id) || []) : [];
                     const hasConflict = dynamicConflicts.some(c => c.level === 1);
 
-                    const isLabBlock = (procedure?.deptId || appt.deptId) === 'dept_xetnghiem';
+                    const blockDeptId = procedure?.deptId || appt.deptId;
+                    const isLabBlock =
+                      blockDeptId === 'dept_xetnghiem' ||
+                      blockDeptId === 'dept_phcn' ||
+                      blockDeptId === 'dept_cdha';
                     const displayWidth = Math.max(width, 100);
 
                     return (

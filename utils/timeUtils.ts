@@ -492,14 +492,15 @@ export const checkConflict = (
     conflictDetails.push({ message: `Thực hiện lịch trình ngoài giờ hành chính (7:30-11:30 hoặc 13:30-17:30).`, level: 2 });
   }
 
-  const isUnassignedSupportPending = (() => {
-    if (staffId && staffId !== 'temp') return false;
-    const targetDeptId = currentProc?.deptId || newApptData?.deptId || '';
-    if (targetDeptId === 'dept_xetnghiem') return true;
-    const status = newApptData?.status;
-    if (status && status !== AppointmentStatus.PENDING) return false;
-    return targetDeptId === 'dept_cdha' || targetDeptId === 'dept_phcn';
-  })();
+  const targetSupportDeptId = currentProc?.deptId || newApptData?.deptId || '';
+  const isTimeOnlySupportDept =
+    targetSupportDeptId === 'dept_xetnghiem' ||
+    targetSupportDeptId === 'dept_phcn' ||
+    targetSupportDeptId === 'dept_cdha';
+
+  const isUnassignedSupportPending = !staffId || staffId === 'temp'
+    ? isTimeOnlySupportDept
+    : false;
 
   if (!staffId || staffId === 'temp') {
     if (!staffId && !isUnassignedSupportPending) {
@@ -643,12 +644,12 @@ export const checkConflict = (
     if (a2) checkStaffAttendance(a2.id, a2.name, a2.role);
   }
 
-  // Machine conflict check
-  let assignedMachineId: string | undefined = newApptData?.assignedMachineId;
+  // Machine conflict check (skipped for XN, PHCN, CĐHA — synced by time only, no performer/machine)
+  let assignedMachineId: string | undefined = isTimeOnlySupportDept ? undefined : newApptData?.assignedMachineId;
   
   const dayAppointments = getDayAppointmentsFromCache(existingAppointments, newDate);
 
-  if (currentProc?.requireMachine) {
+  if (currentProc?.requireMachine && !isTimeOnlySupportDept) {
     if (currentProc.availableMachines?.length) {
       const capacity = currentProc.machineCapacity || 1;
     

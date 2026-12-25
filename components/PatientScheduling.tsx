@@ -623,7 +623,8 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
     
     const hasConflictAppt = patientIdsWithIssues.has(p.id);
     const matchesConflict = !showConflictedOnly || hasConflictAppt;
-    const matchesUnassignedKtv = currentDept.id === 'dept_xetnghiem' || !showUnassignedKtvOnly || patientIdsUnassignedKtv.has(p.id);
+    const isTimeOnlySupportView = currentDept.id === 'dept_xetnghiem' || currentDept.id === 'dept_phcn' || currentDept.id === 'dept_cdha';
+    const matchesUnassignedKtv = isTimeOnlySupportView || !showUnassignedKtvOnly || patientIdsUnassignedKtv.has(p.id);
     const matchesHasSpecialty = isSupportDept || !showHasSpecialtyOnly || patientIdsWithSpecialty.has(p.id);
     
     // Fix: Discharged patients should be visible if showDischarged is true, even if they are "scheduled"
@@ -2143,7 +2144,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                         Có chuyên khoa ({hasSpecialtyCount})
                       </button>
                     )}
-                    {isSupportDept && currentDept.id !== 'dept_xetnghiem' && (
+                    {isSupportDept && currentDept.id !== 'dept_xetnghiem' && currentDept.id !== 'dept_phcn' && currentDept.id !== 'dept_cdha' && (
                       <button
                         onClick={() => {
                           setShowUnassignedKtvOnly(!showUnassignedKtvOnly);
@@ -2249,7 +2250,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                       BH: {p.insuranceLevel}
                                     </span>
                                   )}
-                                  {isSupportDept && currentDept.id !== 'dept_xetnghiem' && patientIdsUnassignedKtv.has(p.id) && (
+                                  {isSupportDept && currentDept.id !== 'dept_xetnghiem' && currentDept.id !== 'dept_phcn' && currentDept.id !== 'dept_cdha' && patientIdsUnassignedKtv.has(p.id) && (
                                     <span className="text-[11px] font-extrabold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-300 border-dashed">
                                       Chờ phân KTV
                                     </span>
@@ -2300,6 +2301,10 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                       const isCurrentDeptProc = procedureDeptId === currentDept.id;
                                       const isSupportOverlayProc = !isCurrentDeptProc && !isSupportDept && procDept?.type === DepartmentType.SUPPORT;
                                       const tooltipLabel = `${proc?.name || 'Lịch trình đã xóa'}${procDept ? ` — ${procDept.name}` : ''}${a.startTime ? ` (${a.startTime})` : ''}`;
+                                      const isTimeOnlyProc =
+                                        procedureDeptId === 'dept_xetnghiem' ||
+                                        procedureDeptId === 'dept_phcn' ||
+                                        procedureDeptId === 'dept_cdha';
                                       return (proc) ? (
                                           <div
                                             key={a.id}
@@ -2307,7 +2312,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                               isCurrentDeptProc
                                                 ? 'bg-white border-slate-200'
                                                 : isSupportOverlayProc
-                                                ? (!a.staffId && procedureDeptId !== 'dept_xetnghiem'
+                                                ? (!a.staffId && !isTimeOnlyProc
                                                     ? 'bg-amber-50 border-amber-300 border-dashed'
                                                     : 'bg-teal-50 border-teal-200')
                                                 : 'bg-slate-50 border-slate-100 opacity-40 grayscale'
@@ -2319,7 +2324,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                                   isCurrentDeptProc
                                                     ? 'bg-primary/10 text-primary'
                                                     : isSupportOverlayProc
-                                                    ? (!a.staffId && procedureDeptId !== 'dept_xetnghiem'
+                                                    ? (!a.staffId && !isTimeOnlyProc
                                                         ? 'bg-amber-100/70 text-amber-800'
                                                         : 'bg-teal-100/70 text-teal-800')
                                                     : 'bg-slate-100 text-slate-400'
@@ -2616,7 +2621,11 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                           pDeptId === 'dept_xetnghiem' ? 'XN' :
                           pDeptId === 'dept_duoc' ? 'Dược' :
                           (DEPARTMENTS.find(d => d.id === pDeptId)?.name || 'CK');
-                        const isWaitingKtv = pDeptId !== 'dept_xetnghiem' && !sa.staffId && sa.status === 'PENDING';
+                        const isTimeOnlyDept =
+                          pDeptId === 'dept_xetnghiem' ||
+                          pDeptId === 'dept_phcn' ||
+                          pDeptId === 'dept_cdha';
+                        const isWaitingKtv = !isTimeOnlyDept && !sa.staffId && sa.status === 'PENDING';
                         return (
                           <button
                             key={sa.id}
@@ -2684,14 +2693,17 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                     const isCrossDeptSupport = !isSupportDept && procDeptId !== currentDept.id && procDept?.type === DepartmentType.SUPPORT;
                                     const canEdit = canEditCurrentDept && (currentUser.role === UserRole.ADMIN || (currentUser.editableDeptIds && currentUser.editableDeptIds.includes(appt.deptId)));
                                     const isAuthorizedCard = canEdit;
-                                    const isLabAppt = procDeptId === 'dept_xetnghiem';
+                                    const isTimeOnlySupportAppt =
+                                      procDeptId === 'dept_xetnghiem' ||
+                                      procDeptId === 'dept_phcn' ||
+                                      procDeptId === 'dept_cdha';
                                     
                                     return (
                                         <div key={appt.id} className="absolute flex items-start gap-3.5" style={{ top, left, zIndex: isDragging ? 50 : 20 }}>
                                             {/* Card Container */}
                                             <div className="relative shrink-0">
                                                 <div 
-                                                    className={`rounded-2xl border-2 shadow-lg flex flex-col overflow-hidden transition-all bg-white ${isDragging ? 'cursor-grabbing scale-105 shadow-2xl ring-4 ring-primary/20' : (isAuthorizedCard ? 'cursor-pointer hover:shadow-xl hover:-translate-y-0.5' : 'cursor-default')} ${hasConflict ? 'border-rose-500 ring-rose-500/10' : hasWarning ? 'border-amber-500 ring-amber-500/10' : (!isLabAppt && !staffMember && appt.status === 'PENDING' ? 'border-dashed border-amber-400 bg-amber-50/20' : (appt.deptId === currentDept.id ? 'border-sky-500 shadow-sky-100/50' : (isCrossDeptSupport ? 'border-teal-300 shadow-teal-100/40' : (isAuthorizedCard ? 'border-sky-300 opacity-95' : 'border-slate-200 opacity-40 grayscale blur-[0.7px] pointer-events-none'))))}`} 
+                                                    className={`rounded-2xl border-2 shadow-lg flex flex-col overflow-hidden transition-all bg-white ${isDragging ? 'cursor-grabbing scale-105 shadow-2xl ring-4 ring-primary/20' : (isAuthorizedCard ? 'cursor-pointer hover:shadow-xl hover:-translate-y-0.5' : 'cursor-default')} ${hasConflict ? 'border-rose-500 ring-rose-500/10' : hasWarning ? 'border-amber-500 ring-amber-500/10' : (!isTimeOnlySupportAppt && !staffMember && appt.status === 'PENDING' ? 'border-dashed border-amber-400 bg-amber-50/20' : (appt.deptId === currentDept.id ? 'border-sky-500 shadow-sky-100/50' : (isCrossDeptSupport ? 'border-teal-300 shadow-teal-100/40' : (isAuthorizedCard ? 'border-sky-300 opacity-95' : 'border-slate-200 opacity-40 grayscale blur-[0.7px] pointer-events-none'))))}`} 
                                                     style={{ width: cardWidth, height: cardHeight }} 
                                                     onClick={() => !isReferralFinished && isAuthorizedCard && onBookAppointment(selectedPatient.id, appt)} 
                                                     onMouseDown={(e) => !isReferralFinished && isAuthorizedCard && handleDragStart(e, appt)}
@@ -2726,7 +2738,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
 
                                                     {/* Content Details */}
                                                     <div className="p-2.5 flex flex-col gap-1.5 flex-1 justify-between overflow-hidden">
-                                                       {isLabAppt ? (
+                                                       {isTimeOnlySupportAppt ? (
                                                          <div className="flex items-center gap-2 text-[15px] font-extrabold text-slate-700 truncate">
                                                            <Clock size={16} className="text-sky-500 shrink-0" />
                                                            <span>{appt.startTime} - {appt.endTime}</span>
@@ -2752,7 +2764,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                                        )}
 
                                                        <div className="flex flex-wrap gap-1.5 mt-auto">
-                                                          {appt.assignedMachineId && (
+                                                          {!isTimeOnlySupportAppt && appt.assignedMachineId && (
                                                              <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-100 text-[13.5px] font-black uppercase tracking-wider shadow-sm">
                                                                 <Cpu size={15} className="text-indigo-500" /> {appt.assignedMachineId}
                                                              </div>
