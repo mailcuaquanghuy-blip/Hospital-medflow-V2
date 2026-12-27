@@ -4,7 +4,7 @@ import { Patient, Appointment, Procedure, Staff, AppointmentStatus, PatientStatu
 import { Button } from './Button';
 import { Search, Plus, Calendar, Clock, User, FileText, Bed, Zap, Monitor, GripVertical, AlertTriangle, Cpu, Info, Copy, Building2, Filter, CheckCircle2, Trash2, Lock, Save, FolderOpen, X, ChevronDown, RefreshCw, Check, Link, Link2, AlertCircle, RotateCcw, Shield, ZoomIn, ZoomOut, History, LogOut, BookmarkCheck, Loader2, StickyNote, Edit3, CalendarDays, Stethoscope } from 'lucide-react';
 
-import { calculateAge, timeStringToMinutes, minutesToPixels, minutesToTimeString, addMinutesToTime, isInsideOfficeHours, checkConflict, getRoleLabel, formatDate, getAbbreviation, getPatientDischargeTag, getDoctorExamAttendanceConflict } from '../utils/timeUtils';
+import { calculateAge, timeStringToMinutes, minutesToPixels, minutesToTimeString, addMinutesToTime, isInsideOfficeHours, checkConflict, getRoleLabel, formatDate, getAbbreviation, getPatientDischargeTag, getDoctorExamAttendanceConflict, getDoctorExamProcedureConflicts, getDoctorExamKindLabel } from '../utils/timeUtils';
 import { CopyRangeModal } from './CopyRangeModal';
 import { BatchLoadModal, BatchLoadOptions } from './BatchLoadModal';
 import { MachineShiftManager } from './MachineShiftManager';
@@ -605,15 +605,20 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
         issuePatients.add(a.patientId);
       }
     });
-    // Also flag patients whose doctor exam falls on a doctor's off day/shift (except :01/:02 weekend markers)
+    // Also flag patients whose doctor exam falls on a doctor's off day/shift (except :01/:02) or overlaps a real procedure (NEVER exam-vs-exam)
     (doctorExamBlocks || []).forEach(b => {
       if (!b || b.date !== currentDate || b.deptId !== currentDept.id) return;
       if (getDoctorExamAttendanceConflict(b, attendanceRecords, staff)) {
         issuePatients.add(b.patientId);
+        return;
+      }
+      const procConflicts = getDoctorExamProcedureConflicts(b, activeApptsToday, procedures, patients);
+      if (procConflicts.length > 0) {
+        issuePatients.add(b.patientId);
       }
     });
     return issuePatients;
-  }, [activeApptsToday, allDynamicConflicts, procedureDeptById, currentDept.id, doctorExamBlocks, currentDate, attendanceRecords, staff]);
+  }, [activeApptsToday, allDynamicConflicts, procedureDeptById, currentDept.id, doctorExamBlocks, currentDate, attendanceRecords, staff, procedures, patients]);
 
   const patientIdsUnassignedKtv = useMemo(() => {
     const waiting = new Set<string>();
@@ -828,6 +833,45 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
       return { ...appt, rowIndex };
     });
   }, [patientAppointments]);
+
+  const patientExamsToday = useMemo(() => {
+    if (!selectedPatient) return [];
+    return (doctorExamBlocks || [])
+      .filter(b => b && b.patientId === selectedPatient.id && b.date === currentDate)
+      .sort((a, b) => (a.sourceTime || a.startTime).localeCompare(b.sourceTime || b.startTime));
+  }, [doctorExamBlocks, selectedPatient, currentDate]);
+
+  // Unified chronological rows for the patient timeline canvas: real appointments + read-only HIS doctor exam cards
+  const patientTimelineItems = useMemo(() => {
+    type RawTimelineItem =
+      | { kind: 'APPT'; id: string; startMin: number; appt: Appointment }
+      | { kind: 'EXAM'; id: string; startMin: number; exam: DoctorExamBlock };
+    type TimelineItem = RawTimelineItem & { rowIndex: number };
+    const items: RawTimelineItem[] = [];
+    patientAppointments.forEach(appt => {
+      items.push({
+        kind: 'APPT',
+        id: appt.id,
+        startMin: timeStringToMinutes(appt.startTime),
+        appt,
+      });
+    });
+    patientExamsToday.forEach(exam => {
+      items.push({
+        kind: 'EXAM',
+        id: `his_exam_${exam.id}`,
+        startMin: timeStringToMinutes(exam.startTime),
+        exam,
+      });
+    });
+    items.sort((a, b) => {
+      if (a.startMin !== b.startMin) return a.startMin - b.startMin;
+      // Show exam cards slightly before regular procedures at the exact same minute
+      if (a.kind !== b.kind) return a.kind === 'EXAM' ? -1 : 1;
+      return a.id.localeCompare(b.id);
+    });
+    return items.map((item, rowIndex): TimelineItem => ({ ...item, rowIndex }));
+  }, [patientAppointments, patientExamsToday]);
 
   // Track earliest appointment start time to trigger automatic scrolling on changes
   const earliestApptStartTime = useMemo(() => {
@@ -2721,79 +2765,6 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                     </div>
                   );
                 })()}
-                {selectedPatient && (() => {
-                  const patientExamsToday = (doctorExamBlocks || [])
-                    .filter(b => b && b.patientId === selectedPatient.id && b.date === currentDate)
-                    .sort((a, b) => (a.sourceTime || a.startTime).localeCompare(b.sourceTime || b.startTime));
-                  if (patientExamsToday.length === 0) return null;
-                  return (
-                    <div className="px-4 py-1.5 bg-indigo-50/40 border-b border-indigo-100/90 flex items-center gap-2 overflow-x-auto shrink-0">
-                      <span className="text-[11px] font-black uppercase tracking-wider text-indigo-700 whitespace-nowrap shrink-0">
-                        Giờ khám BS ({patientExamsToday.length}):
-                      </span>
-                      {patientExamsToday.map(ex => {
-                        const short =
-                          ex.examKind === 'ADMISSION'
-                            ? 'VV'
-                            : ex.examKind === 'HEAD_REVIEW'
-                            ? 'TK'
-                            : ex.examKind === 'DISCHARGE'
-                            ? 'RV'
-                            : ex.examKind === 'WEEKEND_SAT'
-                            ? 'T7'
-                            : ex.examKind === 'WEEKEND_SUN'
-                            ? 'CN'
-                            : 'KB';
-                        const label =
-                          ex.examKind === 'ADMISSION'
-                            ? 'Khám vào viện (chặn trước — phải thực hiện đầu tiên)'
-                            : ex.examKind === 'HEAD_REVIEW'
-                            ? 'BS trưởng khoa khám lại'
-                            : ex.examKind === 'DISCHARGE'
-                            ? 'Khám ra viện'
-                            : ex.examKind === 'WEEKEND_SAT'
-                            ? 'Phiếu T7 (không chặn giờ bận)'
-                            : ex.examKind === 'WEEKEND_SUN'
-                            ? 'Phiếu CN (không chặn giờ bận)'
-                            : 'Khám hàng ngày (chặn trước — phải thực hiện đầu tiên)';
-                        const attError = getDoctorExamAttendanceConflict(ex, attendanceRecords, staff);
-                        const chipCls = attError
-                          ? 'bg-rose-100 text-rose-800 border-rose-400 ring-1 ring-rose-300'
-                          : ex.examKind === 'ADMISSION'
-                          ? 'bg-indigo-100/80 text-indigo-800 border-indigo-300'
-                          : ex.examKind === 'HEAD_REVIEW'
-                          ? 'bg-violet-100/80 text-violet-800 border-violet-300'
-                          : ex.examKind === 'DISCHARGE'
-                          ? 'bg-amber-100/80 text-amber-900 border-amber-300'
-                          : !ex.isBusyBlocking
-                          ? 'bg-white text-slate-600 border-dashed border-slate-300'
-                          : 'bg-slate-100 text-slate-700 border-slate-300';
-                        return (
-                          <div
-                            key={ex.id}
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-bold border whitespace-nowrap shrink-0 ${chipCls}`}
-                            title={`${attError ? `LỖI: ${attError}\n` : ''}${label}\nBS: ${ex.staffName}\nGiờ gốc HIS: ${ex.sourceTime} (${formatDate(ex.sourceDate)})${ex.hisRecordId ? `\nSố phiếu: ${ex.hisRecordId}` : ''}${ex.isBusyBlocking ? `\nChặn giờ BS: ${ex.startTime}–${ex.endTime} (${ex.durationMinutes}p)` : '\nChỉ biểu thị — không chặn giờ'}${ex.note ? `\nGhi chú: ${ex.note}` : ''}`}
-                          >
-                            {attError && <AlertTriangle size={12} className="text-rose-600 shrink-0" />}
-                            <span className="font-black text-[10px]">{short}</span>
-                            <span className="font-mono font-extrabold">
-                              {ex.isBusyBlocking ? `${ex.startTime}–${ex.endTime}` : ex.startTime}
-                            </span>
-                            <span className="opacity-85">{ex.staffName}</span>
-                            {attError && (
-                              <span className="px-1 py-0.2 rounded bg-rose-600 text-white text-[9px] font-black uppercase">
-                                Nghỉ
-                              </span>
-                            )}
-                            {ex.sourceDate !== ex.date && (
-                              <span className="text-[10px] opacity-65">(ghi {formatDate(ex.sourceDate).slice(0, 5)})</span>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })()}
                 {/* Unified Timeline & Detail View */}
                 <div className="flex-1 relative overflow-hidden flex flex-col">
                     <div ref={timelineContainerRef} className="flex-1 overflow-auto relative scrollbar-thin">
@@ -2804,9 +2775,155 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                             
                             <div 
                                 className="py-8 relative z-10 px-4" 
-                                style={{ height: Math.max(480, (Math.max(-1, ...patientAppointmentsWithRow.map(a => a.rowIndex)) + 1) * 190 + 100) }}
+                                style={{ height: Math.max(480, (Math.max(-1, ...patientTimelineItems.map(a => a.rowIndex)) + 1) * 190 + 100) }}
                             >
-                                {patientAppointmentsWithRow.map((appt, idx) => {
+                                {patientTimelineItems.map((item, idx) => {
+                                    if (item.kind === 'EXAM') {
+                                      const ex = item.exam;
+                                      const isWeekend =
+                                        ex.examKind === 'WEEKEND_SAT' ||
+                                        ex.examKind === 'WEEKEND_SUN' ||
+                                        !ex.isBusyBlocking ||
+                                        (ex.sourceTime || '').endsWith(':01') ||
+                                        (ex.sourceTime || '').endsWith(':02');
+                                      const startMin = timeStringToMinutes(ex.startTime);
+                                      const left = (startMin - patientTimeRange.start * 60) * pixelsPerMinute;
+                                      const top = item.rowIndex * 190 + 20;
+                                      const cardWidth = 460;
+                                      const cardHeight = 146;
+                                      const attError = getDoctorExamAttendanceConflict(ex, attendanceRecords, staff);
+                                      const procConflicts = getDoctorExamProcedureConflicts(ex, activeApptsToday, procedures, patients);
+                                      const hasAttError = Boolean(attError);
+                                      const hasProcConflict = procConflicts.length > 0;
+                                      const examAlerts: Array<{ level: 1 | 2; message: string }> = [];
+                                      if (attError) examAlerts.push({ level: 1, message: attError });
+                                      procConflicts.forEach(pc => examAlerts.push({ level: 2, message: pc.message }));
+
+                                      const shortTag =
+                                        ex.examKind === 'ADMISSION'
+                                          ? 'VV'
+                                          : ex.examKind === 'HEAD_REVIEW'
+                                          ? 'TK'
+                                          : ex.examKind === 'DISCHARGE'
+                                          ? 'RV'
+                                          : ex.examKind === 'WEEKEND_SAT'
+                                          ? 'T7 :01'
+                                          : ex.examKind === 'WEEKEND_SUN'
+                                          ? 'CN :02'
+                                          : 'KB';
+
+                                      const borderCls = hasAttError
+                                        ? 'border-rose-500 ring-rose-500/10'
+                                        : hasProcConflict
+                                        ? 'border-amber-500 ring-amber-500/10'
+                                        : isWeekend
+                                        ? 'border-dashed border-slate-300 bg-slate-50/70'
+                                        : ex.examKind === 'ADMISSION'
+                                        ? 'border-indigo-500 shadow-indigo-100/50'
+                                        : ex.examKind === 'HEAD_REVIEW'
+                                        ? 'border-violet-500 shadow-violet-100/50'
+                                        : ex.examKind === 'DISCHARGE'
+                                        ? 'border-amber-500 shadow-amber-100/50'
+                                        : 'border-sky-500 shadow-sky-100/50';
+
+                                      const headerCls = hasAttError
+                                        ? 'bg-rose-50 border-rose-200 text-rose-800'
+                                        : hasProcConflict
+                                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                        : isWeekend
+                                        ? 'bg-slate-100 border-slate-200 text-slate-600'
+                                        : ex.examKind === 'ADMISSION'
+                                        ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                                        : ex.examKind === 'HEAD_REVIEW'
+                                        ? 'bg-violet-50 border-violet-200 text-violet-900'
+                                        : ex.examKind === 'DISCHARGE'
+                                        ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                        : 'bg-sky-50 border-sky-200 text-sky-900';
+
+                                      const examDeptName = DEPARTMENTS.find(d => d.id === ex.deptId)?.name || currentDept.name;
+                                      const displayTitle = getDoctorExamKindLabel(ex.examKind).toUpperCase();
+                                      const timeLabel = isWeekend ? ex.startTime : `${ex.startTime} - ${ex.endTime}`;
+
+                                      return (
+                                        <div key={item.id} className="absolute flex items-start gap-3.5" style={{ top, left, zIndex: 18 }}>
+                                          <div className="relative shrink-0">
+                                            <div
+                                              className={`rounded-2xl border-2 shadow-lg flex flex-col overflow-hidden transition-all bg-white cursor-default ${borderCls}`}
+                                              style={{ width: cardWidth, height: cardHeight }}
+                                              title={`${attError ? `LỖI: ${attError}\n` : ''}${displayTitle}\nBS: ${ex.staffName}\nGiờ gốc HIS: ${ex.sourceTime} (${formatDate(ex.sourceDate)})${ex.hisRecordId ? `\nSố phiếu: ${ex.hisRecordId}` : ''}${isWeekend ? '\nPhiếu cuối tuần — chỉ biểu thị, không chặn giờ' : `\nChặn giờ BS: ${ex.startTime}–${ex.endTime} (${ex.durationMinutes}p)`}${ex.note ? `\nGhi chú: ${ex.note}` : ''}`}
+                                            >
+                                              <div className={`px-3 py-1.5 flex items-center justify-between border-b ${headerCls}`}>
+                                                <div className="flex items-center gap-2 overflow-hidden mr-1">
+                                                  <span className="font-black text-sm uppercase tracking-tighter shrink-0">{timeLabel}</span>
+                                                  <div className="w-px h-3.5 bg-current opacity-25" />
+                                                  <span className="font-extrabold text-base truncate uppercase tracking-tight">{displayTitle}</span>
+                                                </div>
+                                                <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-black border shrink-0 ${
+                                                  isWeekend
+                                                    ? 'bg-white text-slate-500 border-dashed border-slate-300'
+                                                    : 'bg-white/90 text-indigo-700 border-indigo-200'
+                                                }`}>
+                                                  HIS · {shortTag}
+                                                </span>
+                                              </div>
+
+                                              <div className="p-2.5 flex flex-col gap-1.5 flex-1 justify-between overflow-hidden">
+                                                <div className="flex flex-col gap-1 overflow-hidden">
+                                                  <div className="flex items-center gap-2 text-[16px] font-black truncate text-slate-800">
+                                                    <User size={18} className="text-slate-400 shrink-0" />
+                                                    <span>{ex.staffName}</span>
+                                                  </div>
+                                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 ml-6 text-[12px] font-semibold text-slate-500">
+                                                    <span className="font-mono">HIS: {ex.sourceTime}</span>
+                                                    {ex.sourceDate !== ex.date && (
+                                                      <span className="text-amber-600">(ghi {formatDate(ex.sourceDate).slice(0, 5)})</span>
+                                                    )}
+                                                    {ex.hisRecordId && (
+                                                      <span className="font-mono text-slate-400 truncate max-w-[180px]">#{ex.hisRecordId}</span>
+                                                    )}
+                                                  </div>
+                                                </div>
+
+                                                <div className="flex flex-wrap items-center gap-1.5 mt-auto">
+                                                  <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-slate-50 text-slate-700 border border-slate-100 text-[13.5px] font-black uppercase tracking-wider truncate max-w-[310px] shadow-sm">
+                                                    <Building2 size={15} className="text-slate-500" /> {examDeptName}
+                                                  </div>
+                                                  {isWeekend ? (
+                                                    <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-slate-100 text-slate-500 border border-dashed border-slate-300 text-[11px] font-bold">
+                                                      Không chặn giờ
+                                                    </span>
+                                                  ) : (
+                                                    <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-100 text-[11px] font-bold">
+                                                      {ex.durationMinutes}p
+                                                    </span>
+                                                  )}
+                                                </div>
+                                              </div>
+                                            </div>
+                                          </div>
+
+                                          {examAlerts.length > 0 && (
+                                            <div className="flex flex-col gap-1.5 min-w-[260px] max-w-[390px] shrink-0 pt-0.5">
+                                              {examAlerts.map((al, aIdx) => (
+                                                <div
+                                                  key={aIdx}
+                                                  className={`flex items-start gap-2 px-3 py-1.5 rounded-xl border shadow-sm ${
+                                                    al.level === 1
+                                                      ? 'bg-rose-50/95 border-rose-300 text-rose-800'
+                                                      : 'bg-amber-50/95 border-amber-300 text-amber-900'
+                                                  }`}
+                                                >
+                                                  <AlertCircle size={16} className={`shrink-0 mt-0.5 ${al.level === 1 ? 'text-rose-600' : 'text-amber-600'}`} />
+                                                  <span className="text-[13px] font-bold leading-snug break-words">{al.message}</span>
+                                                </div>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+
+                                    const appt = { ...item.appt, rowIndex: item.rowIndex };
                                     const proc = procedures.find(pr => pr.id === appt.procedureId);
                                     const staffMember = staff.find(s => s.id === appt.staffId);
                                     const isDragging = dragState?.id === appt.id;

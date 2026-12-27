@@ -105,6 +105,137 @@ export const getDoctorExamAttendanceConflict = (
   return null;
 };
 
+/**
+ * Returns true if a procedure represents a doctor exam / ward round / admin entry
+ * so that exam-vs-exam overlaps do NOT emit warnings (only exam-vs-procedure warns).
+ */
+export const isExamLikeProcedure = (proc?: Procedure | null): boolean => {
+  if (!proc) return false;
+  if (proc.isPreRequisite) return true;
+  const cat = (proc.category || '').toLowerCase().trim();
+  if (cat === 'hành chính' || cat === 'hanh chinh') return true;
+  const n = (proc.name || '').toLowerCase().trim();
+  return (
+    n.includes('đi buồng') ||
+    n.includes('di buong') ||
+    n.includes('khám vào viện') ||
+    n.includes('kham vao vien') ||
+    n.includes('khám ra viện') ||
+    n.includes('kham ra vien') ||
+    n.includes('khám hàng ngày') ||
+    n.includes('kham hang ngay') ||
+    n.includes('khám bệnh') ||
+    n.includes('kham benh')
+  );
+};
+
+export interface DoctorExamProcedureConflictItem {
+  apptId: string;
+  patientName: string;
+  procedureName: string;
+  startTime: string;
+  endTime: string;
+  reason: 'DOCTOR_BUSY' | 'PREREQ';
+  message: string;
+}
+
+/**
+ * Finds real (non-exam) procedures that conflict with a doctor exam block.
+ * Exam-vs-exam overlaps and weekend marker notes (:01 / :02) NEVER produce conflicts.
+ */
+export const getDoctorExamProcedureConflicts = (
+  block: DoctorExamBlock | null | undefined,
+  appointments: Appointment[],
+  procedures: Procedure[],
+  patients: Patient[]
+): DoctorExamProcedureConflictItem[] => {
+  if (!block || !block.isBusyBlocking) return [];
+  const sourceTime = block.sourceTime || '';
+  if (
+    block.examKind === 'WEEKEND_SAT' ||
+    block.examKind === 'WEEKEND_SUN' ||
+    sourceTime.endsWith(':01') ||
+    sourceTime.endsWith(':02')
+  ) {
+    return [];
+  }
+
+  const bStart = timeStringToMinutes(block.startTime);
+  const bEnd = timeStringToMinutes(block.endTime);
+  if (bEnd <= bStart) return [];
+
+  const isFromSept5 = block.date >= '2026-09-05';
+  const results: DoctorExamProcedureConflictItem[] = [];
+  const seenApptIds = new Set<string>();
+
+  for (const appt of appointments) {
+    if (!appt || appt.isDeleted) continue;
+    if (appt.date !== block.date) continue;
+
+    const proc = getProcFromCache(procedures, appt.procedureId);
+    // Strictly skip exam-like appointments (giờ khám trùng giờ khám thì không cảnh báo)
+    if (isExamLikeProcedure(proc)) continue;
+
+    const aStart = timeStringToMinutes(appt.startTime);
+    const aEnd = timeStringToMinutes(appt.endTime);
+    if (aEnd <= aStart) continue;
+
+    const patient = getPatientFromCache(patients, appt.patientId);
+    const pName = patient?.name || 'Bệnh nhân';
+    const procName = proc?.name || 'Thủ thuật';
+
+    // 1) Prerequisite check: ADMISSION / DAILY must finish before patient's non-independent procedures in same dept
+    const procDeptId = proc?.deptId || appt.deptId || '';
+    if (
+      (block.examKind === 'ADMISSION' || block.examKind === 'DAILY') &&
+      appt.patientId === block.patientId &&
+      !proc?.isIndependent &&
+      (!procDeptId || procDeptId === block.deptId) &&
+      aStart <= bEnd
+    ) {
+      seenApptIds.add(appt.id);
+      results.push({
+        apptId: appt.id,
+        patientName: pName,
+        procedureName: procName,
+        startTime: appt.startTime,
+        endTime: appt.endTime,
+        reason: 'PREREQ',
+        message: `Thủ thuật "${procName}" (${appt.startTime}–${appt.endTime}) trước/chưa qua giờ khám đầu ngày`,
+      });
+      continue;
+    }
+
+    // 2) Doctor busy overlap check with real procedure
+    const isDoctorInAppt =
+      appt.staffId === block.staffId ||
+      appt.assistant1Id === block.staffId ||
+      appt.assistant2Id === block.staffId;
+    if (!isDoctorInAppt) continue;
+
+    const intervals = getStaffBusyIntervalsInAppointment(proc, block.staffId, aStart, appt);
+    const hasOverlap = intervals.some(cInt =>
+      isFromSept5
+        ? Math.max(cInt.start, bStart) <= Math.min(cInt.end, bEnd)
+        : Math.max(cInt.start, bStart) < Math.min(cInt.end, bEnd)
+    );
+    if (hasOverlap && !seenApptIds.has(appt.id)) {
+      seenApptIds.add(appt.id);
+      results.push({
+        apptId: appt.id,
+        patientName: pName,
+        procedureName: procName,
+        startTime: appt.startTime,
+        endTime: appt.endTime,
+        reason: 'DOCTOR_BUSY',
+        message: `Trùng ${procName} — BN "${pName}" (${appt.startTime}–${appt.endTime})`,
+      });
+    }
+  }
+
+  return results;
+};
+
 const timeStringToMinutesCache = new Map<string, number>();
 const minutesToTimeStringCache = new Map<number, string>();
 
@@ -1031,8 +1162,9 @@ export const checkConflict = (
   }
 
   // Check doctor exam busy blocks (separate from patient appointments; weekend markers never block)
+  // Only warn when a doctor exam conflicts with a real procedure — exam-vs-exam NEVER warns.
   const effectiveExamBlocks = doctorExamBlocks !== undefined ? doctorExamBlocks : globalDoctorExamBlocks;
-  if (effectiveExamBlocks.length > 0) {
+  if (effectiveExamBlocks.length > 0 && !isExamLikeProcedure(currentProc)) {
     const blockingExamBlocks = effectiveExamBlocks.filter(
       b => b && b.isBusyBlocking && b.date === newDate
     );

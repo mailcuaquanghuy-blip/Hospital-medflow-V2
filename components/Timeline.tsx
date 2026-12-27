@@ -2,7 +2,7 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { Staff, Appointment, AppointmentStatus, Procedure, Patient, TimelineViewMode, Department, DepartmentType, UserAccount, UserRole, ScheduleSnapshot, AttendanceRecord, ConflictDetail, DoctorExamBlock, DoctorExamKind } from '../types';
 import { BUSINESS_HOURS, DEPARTMENTS } from '../constants';
-import { timeStringToMinutes, minutesToPixels, calculateAge, isInsideOfficeHours, getRoleLabel, minutesToTimeString, checkConflict, getLocalDateString, getPatientDischargeTag, getDoctorExamKindLabel, getDoctorExamAttendanceConflict } from '../utils/timeUtils';
+import { timeStringToMinutes, minutesToPixels, calculateAge, isInsideOfficeHours, getRoleLabel, minutesToTimeString, checkConflict, getLocalDateString, getPatientDischargeTag, getDoctorExamKindLabel, getDoctorExamAttendanceConflict, getDoctorExamProcedureConflicts } from '../utils/timeUtils';
 import { Zap, User, UserCog, Monitor, Filter, FilterX, Calendar, Bed, Clock, Search, Check, ChevronDown, ChevronUp, Printer, Building2, AlertTriangle, Info, Plus, RefreshCw, FileText, Link2, ArrowUpDown, History, CheckCircle2, BookmarkCheck, Loader2, X, Stethoscope } from 'lucide-react';
 import { downloadCSV, copyTableToClipboard } from '../utils/csvUtils';
 import { getBaselineAppointments, getAllBaselineAppointments, setSessionBaseline, calculateDeviations, DeviationItem, formatDateVi } from '../utils/scheduleHistoryUtils';
@@ -246,6 +246,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     startTime: string;
     endTime: string;
     isBusyBlocking: boolean;
+    hasAttendanceError?: boolean;
     items: DoctorExamBlock[];
   } | null>(null);
 
@@ -429,9 +430,86 @@ export const Timeline: React.FC<TimelineProps> = ({
     return appointments.filter(a => a.date === date);
   }, [appointments, date]);
 
+  const dayDoctorExams = useMemo(() => {
+    return (doctorExamBlocks || []).filter(b => {
+      if (!b || b.date !== date) return false;
+      if (currentDept && currentDept.type === DepartmentType.CLINICAL) {
+        return b.deptId === currentDept.id;
+      }
+      return true;
+    });
+  }, [doctorExamBlocks, date, currentDept]);
+
+  // Virtual read-only procedures & appointments representing HIS doctor exams right inside Timeline Khoa
+  const virtualExamProcedures = useMemo<Procedure[]>(() => {
+    const deptId = currentDept?.id || '';
+    const mk = (kind: DoctorExamKind, name: string, durationMinutes: number): Procedure => ({
+      id: `__his_exam_${kind}`,
+      name,
+      category: 'Hành chính',
+      deptId,
+      durationMinutes,
+      busyMinutes: durationMinutes,
+      restMinutes: 0,
+      isIndependent: false,
+      isPreRequisite: kind === 'ADMISSION' || kind === 'DAILY',
+    } as Procedure);
+    return [
+      mk('ADMISSION', 'Khám vào viện (HIS)', 3),
+      mk('DAILY', 'Khám hàng ngày (HIS)', 5),
+      mk('HEAD_REVIEW', 'BS trưởng khoa khám lại (HIS)', 1),
+      mk('DISCHARGE', 'Khám ra viện (HIS)', 2),
+      mk('WEEKEND_SAT', 'Phiếu T7 :01 (HIS)', 0),
+      mk('WEEKEND_SUN', 'Phiếu CN :02 (HIS)', 0),
+    ];
+  }, [currentDept?.id]);
+
+  const allProcedures = useMemo(() => {
+    return [...procedures, ...virtualExamProcedures];
+  }, [procedures, virtualExamProcedures]);
+
+  const virtualExamByApptId = useMemo(() => {
+    const map = new Map<string, DoctorExamBlock>();
+    dayDoctorExams.forEach(b => {
+      map.set(`his_exam_${b.id}`, b);
+    });
+    return map;
+  }, [dayDoctorExams]);
+
+  const virtualExamAppointments = useMemo<Appointment[]>(() => {
+    if (!showDoctorExams) return [];
+    return dayDoctorExams.map(b => {
+      const startMin = timeStringToMinutes(b.startTime);
+      const safeStart = isNaN(startMin) ? 480 : startMin;
+      const rawEnd = timeStringToMinutes(b.endTime);
+      const endMin = (!isNaN(rawEnd) && rawEnd > safeStart)
+        ? rawEnd
+        : safeStart + Math.max(b.durationMinutes || 0, 1);
+      return {
+        id: `his_exam_${b.id}`,
+        patientId: b.patientId,
+        staffId: b.staffId,
+        procedureId: `__his_exam_${b.examKind}`,
+        deptId: b.deptId || currentDept?.id || '',
+        date: b.date,
+        startTime: b.startTime,
+        endTime: b.isBusyBlocking ? b.endTime : minutesToTimeString(endMin),
+        status: AppointmentStatus.COMPLETED,
+        notes: b.note || '',
+      };
+    });
+  }, [dayDoctorExams, showDoctorExams, currentDept?.id]);
+
+  const dayCombinedAppointments = useMemo(() => {
+    if (viewMode !== 'GENERAL' || !showDoctorExams || virtualExamAppointments.length === 0) {
+      return dayAppointments;
+    }
+    return [...dayAppointments, ...virtualExamAppointments];
+  }, [dayAppointments, virtualExamAppointments, viewMode, showDoctorExams]);
+
   // Patients actually having appointments today in this department / related specialties
   const activePatients = useMemo(() => {
-    const activePatientIds = new Set(dayAppointments.map(a => a.patientId));
+    const activePatientIds = new Set(dayCombinedAppointments.map(a => a.patientId));
     return patients
       .filter(p => {
         if (!activePatientIds.has(p.id)) return false;
@@ -441,7 +519,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         return true;
       })
       .sort((a, b) => compareNamesByFirstName(a.name, b.name));
-  }, [dayAppointments, patients, currentDept]);
+  }, [dayCombinedAppointments, patients, currentDept]);
 
   // Departments actually relevant today for currentDept
   const activeDepartments = useMemo(() => {
@@ -449,8 +527,8 @@ export const Timeline: React.FC<TimelineProps> = ({
     const relevantDeptIds = new Set<string>();
     relevantDeptIds.add(currentDept.id);
 
-    dayAppointments.forEach(a => {
-      const proc = procedures.find(p => p.id === a.procedureId);
+    dayCombinedAppointments.forEach(a => {
+      const proc = allProcedures.find(p => p.id === a.procedureId);
       const procedureDeptId = proc?.deptId || a.deptId;
       const patient = patients.find(p => p.id === a.patientId);
 
@@ -472,14 +550,15 @@ export const Timeline: React.FC<TimelineProps> = ({
     });
 
     return DEPARTMENTS.filter(d => relevantDeptIds.has(d.id));
-  }, [dayAppointments, procedures, patients, currentDept]);
+  }, [dayCombinedAppointments, allProcedures, patients, currentDept]);
 
   // Procedures actually performed today for currentDept and related specialties
   const activeProcedures = useMemo(() => {
-    const todayProcIds = new Set(dayAppointments.map(a => a.procedureId));
-    return procedures
+    const todayProcIds = new Set(dayCombinedAppointments.map(a => a.procedureId));
+    return allProcedures
       .filter(p => {
         if (!todayProcIds.has(p.id)) return false;
+        if (p.id.startsWith('__his_exam_')) return true;
         if (currentDept?.type === DepartmentType.CLINICAL) {
           const procDept = DEPARTMENTS.find(d => d.id === p.deptId);
           // Chỉ hiển thị thủ thuật của chính khoa này hoặc của chuyên khoa hỗ trợ (SUPPORT)
@@ -490,12 +569,12 @@ export const Timeline: React.FC<TimelineProps> = ({
         return true;
       })
       .sort((a, b) => a.name.localeCompare(b.name, 'vi'));
-  }, [dayAppointments, procedures, currentDept]);
+  }, [dayCombinedAppointments, allProcedures, currentDept]);
 
   // Staff actually working today
   const activeStaff = useMemo(() => {
     const todayStaffIds = new Set();
-    dayAppointments.forEach(a => {
+    dayCombinedAppointments.forEach(a => {
       if (a.staffId) todayStaffIds.add(a.staffId);
       if (a.assistant1Id) todayStaffIds.add(a.assistant1Id);
       if (a.assistant2Id) todayStaffIds.add(a.assistant2Id);
@@ -503,7 +582,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     return staff
       .filter(s => todayStaffIds.has(s.id))
       .sort((a, b) => compareNamesByFirstName(a.name, b.name));
-  }, [dayAppointments, staff]);
+  }, [dayCombinedAppointments, staff]);
 
   // Machines actually active today
   const activeMachines = useMemo(() => {
@@ -631,6 +710,8 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const allDynamicConflicts = useMemo(() => {
     const conflicts = new Map<string, ConflictDetail[]>();
+    const activeRealAppts = dayAppts.filter(a => a && !a.isDeleted);
+
     dayAppts.forEach(a => {
       const res = checkConflict(
         a.startTime,
@@ -654,65 +735,42 @@ export const Timeline: React.FC<TimelineProps> = ({
         conflicts.set(a.id, res.conflictDetails);
       }
     });
+
+    // Conflicts for virtual HIS doctor exam rows:
+    // ONLY warn on doctor attendance/off-day error (except :01/:02) or overlap with a REAL procedure.
+    // NEVER warn when doctor exam overlaps another doctor exam.
+    dayDoctorExams.forEach(block => {
+      const details: ConflictDetail[] = [];
+      const attError = getDoctorExamAttendanceConflict(block, attendanceRecords, staff);
+      if (attError) {
+        details.push({ message: attError, level: 1 });
+      }
+      const procConflicts = getDoctorExamProcedureConflicts(block, activeRealAppts, procedures, patients);
+      procConflicts.forEach(pc => {
+        details.push({ message: pc.message, level: 1 });
+      });
+      if (details.length > 0) {
+        conflicts.set(`his_exam_${block.id}`, details);
+      }
+    });
+
     return conflicts;
-  }, [dayAppts, staff, procedures, attendanceRecords, patients, doctorExamBlocks]);
+  }, [dayAppts, staff, procedures, attendanceRecords, patients, doctorExamBlocks, dayDoctorExams]);
 
-  const dayDoctorExams = useMemo(() => {
-    return (doctorExamBlocks || []).filter(b => {
-      if (!b || b.date !== date) return false;
-      if (currentDept && currentDept.type === DepartmentType.CLINICAL) {
-        return b.deptId === currentDept.id;
-      }
-      return true;
-    });
-  }, [doctorExamBlocks, date, currentDept]);
-
-  const groupedDoctorExams = useMemo(() => {
-    const map = new Map<string, {
-      key: string;
-      staffId: string;
-      staffName: string;
-      examKind: DoctorExamKind;
-      startTime: string;
-      endTime: string;
-      isBusyBlocking: boolean;
-      hasAttendanceError: boolean;
-      items: DoctorExamBlock[];
-    }>();
-
+  const examConflictCount = useMemo(() => {
+    let count = 0;
     dayDoctorExams.forEach(b => {
-      const key = `${b.staffId}|${b.startTime}|${b.examKind}`;
-      const hasErr = Boolean(getDoctorExamAttendanceConflict(b, attendanceRecords, staff));
-      const existing = map.get(key);
-      if (existing) {
-        if (b.endTime > existing.endTime) existing.endTime = b.endTime;
-        if (hasErr) existing.hasAttendanceError = true;
-        existing.items.push(b);
-      } else {
-        map.set(key, {
-          key,
-          staffId: b.staffId,
-          staffName: b.staffName,
-          examKind: b.examKind,
-          startTime: b.startTime,
-          endTime: b.endTime,
-          isBusyBlocking: b.isBusyBlocking,
-          hasAttendanceError: hasErr,
-          items: [b],
-        });
+      if ((allDynamicConflicts.get(`his_exam_${b.id}`) || []).some(c => c.level === 1)) {
+        count++;
       }
     });
-
-    return Array.from(map.values()).sort((a, b) => {
-      const tCmp = a.startTime.localeCompare(b.startTime);
-      if (tCmp !== 0) return tCmp;
-      return a.staffName.localeCompare(b.staffName, 'vi');
-    });
-  }, [dayDoctorExams, attendanceRecords, staff]);
+    return count;
+  }, [dayDoctorExams, allDynamicConflicts]);
 
   const filteredAppointments = useMemo(() => {
     // Only process appointments for the current active date that belong to currentDept or related specialties
-    let result = dayAppointments;
+    // In GENERAL (TIMELINE KHOA), include virtual HIS doctor exam rows when showDoctorExams is enabled
+    let result = dayCombinedAppointments;
     
     // Quick pre-indexing for O(1) lookup
     const patMap = new Map<string, Patient>();
@@ -720,7 +778,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     const staffMap = new Map<string, Staff>();
     staff.forEach(s => staffMap.set(s.id, s));
     const procMap = new Map<string, Procedure>();
-    procedures.forEach(pr => procMap.set(pr.id, pr));
+    allProcedures.forEach(pr => procMap.set(pr.id, pr));
 
     // Đảm bảo chỉ xử lý đúng các lịch trình thuộc khoa hiện tại hoặc chuyên khoa liên quan
     if (currentDept) {
@@ -1041,7 +1099,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         });
     }
     return enriched;
-  }, [appointments, date, filterModifiedOnly, deviations, filterText, patients, staff, procedures, viewMode, sortBy, sortDir, headerPatientStatusFilters, headerPatientFilters, headerBedTypeFilters, headerDeptFilters, headerProcedureStatusFilters, headerProcedureFilters, headerStaffRoleFilters, headerStaffIdFilters, headerTimeShiftFilters, headerMachineFilters, currentDept, allDynamicConflicts]);
+  }, [dayCombinedAppointments, date, filterModifiedOnly, deviations, filterText, patients, staff, allProcedures, viewMode, sortBy, sortDir, headerPatientStatusFilters, headerPatientFilters, headerBedTypeFilters, headerDeptFilters, headerProcedureStatusFilters, headerProcedureFilters, headerStaffRoleFilters, headerStaffIdFilters, headerTimeShiftFilters, headerMachineFilters, currentDept, allDynamicConflicts]);
 
   const getStatusColor = (status: AppointmentStatus, isOutside: boolean, isIndependent: boolean = false, isCurrentDept: boolean = true) => {
     if (!isCurrentDept) return 'bg-slate-50 border-slate-200 text-slate-400 opacity-40 grayscale-[0.5]';
@@ -1112,7 +1170,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       const isDeleted = !!appt.isDeleted || devItem?.type === 'DELETED';
       const patient = patients.find(p => p.id === appt.patientId);
       const staffMember = staff.find(s => s.id === appt.staffId);
-      const procedure = procedures.find(p => p.id === appt.procedureId);
+      const procedure = allProcedures.find(p => p.id === appt.procedureId);
       const procedureDeptId = procedure?.deptId || appt.deptId;
       const performingDept = DEPARTMENTS.find(d => d.id === procedureDeptId);
       const dischargeTag = getPatientDischargeTag(patient);
@@ -1224,7 +1282,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       const isDeleted = !!appt.isDeleted || devItem?.type === 'DELETED';
       const patient = patients.find(p => p.id === appt.patientId);
       const staffMember = staff.find(s => s.id === appt.staffId);
-      const procedure = procedures.find(p => p.id === appt.procedureId);
+      const procedure = allProcedures.find(p => p.id === appt.procedureId);
       const procedureDeptId = procedure?.deptId || appt.deptId;
       const performingDept = DEPARTMENTS.find(d => d.id === procedureDeptId);
 
@@ -1355,7 +1413,7 @@ export const Timeline: React.FC<TimelineProps> = ({
               </button>
             )}
 
-            {/* Toggle Giờ khám bác sĩ (HIS) */}
+            {/* Bật/tắt hiển thị giờ khám BS (HIS) ngay trên bảng Timeline khoa */}
             {dayDoctorExams.length > 0 && (
               <button
                 type="button"
@@ -1365,11 +1423,17 @@ export const Timeline: React.FC<TimelineProps> = ({
                     ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
                     : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
                 }`}
-                title="Bật/tắt thanh giờ khám bác sĩ đồng bộ từ HIS"
+                title="Bật/tắt hiển thị các dòng giờ khám bác sĩ (HIS) trực tiếp trong bảng Timeline khoa"
               >
                 <Stethoscope size={14} />
-                <span className="hidden sm:inline">Giờ khám BS</span>
-                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${showDoctorExams ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-600'}`}>
+                <span>Giờ khám BS</span>
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
+                  examConflictCount > 0
+                    ? 'bg-rose-600 text-white'
+                    : showDoctorExams
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-200 text-slate-600'
+                }`}>
                   {dayDoctorExams.length}
                 </span>
               </button>
@@ -1447,65 +1511,7 @@ export const Timeline: React.FC<TimelineProps> = ({
           )}
         </div>
 
-        {showDoctorExams && groupedDoctorExams.length > 0 && (
-          <div className="px-4 py-2 bg-indigo-50/40 border-b border-indigo-100 flex items-center gap-2 flex-wrap shrink-0">
-            <span className="text-[11px] font-black uppercase tracking-wider text-indigo-700 flex items-center gap-1.5 shrink-0">
-              <Stethoscope size={13} />
-              Giờ khám BS (HIS):
-            </span>
-            {groupedDoctorExams.map(group => {
-              const short =
-                group.examKind === 'ADMISSION'
-                  ? 'VV'
-                  : group.examKind === 'HEAD_REVIEW'
-                  ? 'TK'
-                  : group.examKind === 'DISCHARGE'
-                  ? 'RV'
-                  : group.examKind === 'WEEKEND_SAT'
-                  ? 'T7'
-                  : group.examKind === 'WEEKEND_SUN'
-                  ? 'CN'
-                  : 'KB';
-              const chipStyle = group.hasAttendanceError
-                ? 'bg-rose-100 text-rose-800 border-rose-400 ring-1 ring-rose-300'
-                : group.examKind === 'ADMISSION'
-                ? 'bg-indigo-100/80 text-indigo-800 border-indigo-300'
-                : group.examKind === 'HEAD_REVIEW'
-                ? 'bg-violet-100/80 text-violet-800 border-violet-300'
-                : group.examKind === 'DISCHARGE'
-                ? 'bg-amber-100/80 text-amber-900 border-amber-300'
-                : !group.isBusyBlocking
-                ? 'bg-white text-slate-600 border-dashed border-slate-300'
-                : 'bg-slate-100 text-slate-700 border-slate-300';
-              return (
-                <button
-                  key={group.key}
-                  type="button"
-                  onClick={() => setSelectedExamGroup(group)}
-                  className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 hover:shadow-xs transition-all cursor-pointer ${chipStyle}`}
-                  title={group.hasAttendanceError ? 'LỖI: Bác sĩ khám trùng ngày/buổi nghỉ! Nhấn để xem chi tiết' : (group.isBusyBlocking ? 'Nhấn để xem danh sách bệnh nhân & giờ gốc HIS' : 'Phiếu cuối tuần — không chặn giờ bận, nhấn để xem chi tiết')}
-                >
-                  {group.hasAttendanceError && <AlertTriangle size={12} className="text-rose-600 shrink-0" />}
-                  <span className="font-black">{short}</span>
-                  <span className="font-mono">{group.isBusyBlocking ? `${group.startTime}–${group.endTime}` : group.startTime}</span>
-                  <span className="opacity-80">{group.staffName}</span>
-                  {group.hasAttendanceError && (
-                    <span className="px-1 py-0.2 rounded bg-rose-600 text-white text-[9px] font-black uppercase">
-                      Nghỉ
-                    </span>
-                  )}
-                  {group.items.length > 1 ? (
-                    <span className="px-1.5 py-0.2 rounded-md bg-white/80 text-[10px] font-black border border-black/10">
-                      {group.items.length} BN
-                    </span>
-                  ) : (
-                    <span className="opacity-70 truncate max-w-[140px]">· {group.items[0].patientName}</span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        )}
+
 
         <div className="flex-1 overflow-auto scrollbar-thin scrollbar-thumb-slate-300 relative">
           {(() => {
@@ -1846,11 +1852,20 @@ export const Timeline: React.FC<TimelineProps> = ({
                 </thead>
                 <tbody className="bg-white divide-y divide-slate-100">
               {filteredAppointments.map((appt, idx) => {
-                const devItem = deviations.find(d => d.id === appt.id);
-                const isDeleted = !!appt.isDeleted || devItem?.type === 'DELETED';
+                const hisExamBlock = virtualExamByApptId.get(appt.id);
+                const isHisExam = Boolean(hisExamBlock);
+                const isWeekendExam = isHisExam && (
+                  hisExamBlock!.examKind === 'WEEKEND_SAT' ||
+                  hisExamBlock!.examKind === 'WEEKEND_SUN' ||
+                  !hisExamBlock!.isBusyBlocking ||
+                  (hisExamBlock!.sourceTime || '').endsWith(':01') ||
+                  (hisExamBlock!.sourceTime || '').endsWith(':02')
+                );
+                const devItem = isHisExam ? undefined : deviations.find(d => d.id === appt.id);
+                const isDeleted = !isHisExam && (!!appt.isDeleted || devItem?.type === 'DELETED');
                 const patient = patients.find(p => p.id === appt.patientId);
                 const staffMember = staff.find(s => s.id === appt.staffId);
-                const procedure = procedures.find(p => p.id === appt.procedureId);
+                const procedure = allProcedures.find(p => p.id === appt.procedureId);
                 const procedureDeptId = procedure?.deptId || appt.deptId;
                 const performingDept = DEPARTMENTS.find(d => d.id === procedureDeptId);
 
@@ -1864,13 +1879,13 @@ export const Timeline: React.FC<TimelineProps> = ({
 
                 // If endTime is missing, corrupted, or not strictly after start time, calculate based on procedure duration
                 if (isNaN(endMin) || endMin <= startMin) {
-                  endMin = startMin + procDuration;
+                  endMin = startMin + Math.max(procDuration, 1);
                 }
 
-                const duration = Math.max(endMin - startMin, 5);
+                const duration = Math.max(endMin - startMin, isHisExam ? 3 : 5);
                 const exactWidth = minutesToPixels(duration, pixelsPerMinute);
                 const left = minutesToPixels(startMin, pixelsPerMinute);
-                const isOutside = !isDeleted && !isInsideOfficeHours(startMin, endMin);
+                const isOutside = !isDeleted && !isWeekendExam && !isInsideOfficeHours(startMin, endMin);
                 
                 const dynamicConflicts = !isDeleted ? (allDynamicConflicts.get(appt.id) || []) : [];
                 const hasConflict = dynamicConflicts.some(c => c.level === 1);
@@ -1878,9 +1893,24 @@ export const Timeline: React.FC<TimelineProps> = ({
 
                 // Format start and end time text strings cleanly (HH:MM)
                 const displayStartTime = appt.startTime || minutesToTimeString(startMin);
-                const displayEndTime = (appt.endTime && rawEndMin > startMin) ? appt.endTime : minutesToTimeString(endMin);
+                const displayEndTime = isWeekendExam
+                  ? displayStartTime
+                  : ((appt.endTime && rawEndMin > startMin) ? appt.endTime : minutesToTimeString(endMin));
 
                 const procedureName = procedure?.name || (isDeleted ? 'Lịch trình đã xóa' : 'Lịch trình không rõ');
+                const examShortTag = isHisExam
+                  ? (hisExamBlock!.examKind === 'ADMISSION'
+                      ? 'VV'
+                      : hisExamBlock!.examKind === 'HEAD_REVIEW'
+                      ? 'TK'
+                      : hisExamBlock!.examKind === 'DISCHARGE'
+                      ? 'RV'
+                      : hisExamBlock!.examKind === 'WEEKEND_SAT'
+                      ? 'T7 :01'
+                      : hisExamBlock!.examKind === 'WEEKEND_SUN'
+                      ? 'CN :02'
+                      : 'KB')
+                  : '';
                 // Đảm bảo thẻ có độ dài tối thiểu đủ để hiển thị đầy đủ 100% tên thủ thuật (không bị cắt bớt thành dấu 3 chấm ...)
                 const minNameWidth = Math.max(Math.ceil(procedureName.length * 8.5) + 24, 90);
                 const cardWidth = Math.max(exactWidth, minNameWidth);
@@ -1888,7 +1918,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                 const isBgHighlight = hasConflict || isOutside;
                 const stickyCellBg = isDeleted 
                   ? 'bg-slate-50/90' 
-                  : (isBgHighlight ? 'bg-[#fff5f5]' : 'bg-white');
+                  : (isBgHighlight ? 'bg-[#fff5f5]' : (isHisExam && isWeekendExam ? 'bg-slate-50/60' : 'bg-white'));
                 const stickyCellHover = isDeleted 
                   ? 'group-hover:bg-slate-100/90' 
                   : (isBgHighlight ? 'group-hover:bg-rose-100/60' : 'group-hover:bg-slate-50');
@@ -1897,20 +1927,63 @@ export const Timeline: React.FC<TimelineProps> = ({
                   procedureDeptId === 'dept_xetnghiem' ||
                   procedureDeptId === 'dept_phcn' ||
                   procedureDeptId === 'dept_cdha';
-                const marqueeContent = isTimeOnlySupportAppt
-                  ? `(${procedureName}) ${displayStartTime} - ${displayEndTime}`
-                  : `(${procedureName}) ${displayStartTime} - ${displayEndTime}, ${staffMember?.name || 'Chờ phân KTV'}${appt.assistant1Id ? `, Phụ 1: ${staff.find(s => s.id === appt.assistant1Id)?.name}` : ''}${appt.assistant2Id ? `, Phụ 2: ${staff.find(s => s.id === appt.assistant2Id)?.name}` : ''}${appt.assignedMachineId ? `, Máy: ${appt.assignedMachineId.replace(/-/g, '')}` : ''}`;
+
+                const openRowDetail = () => {
+                  if (isDeleted) return;
+                  if (isHisExam && hisExamBlock) {
+                    setSelectedExamGroup({
+                      key: hisExamBlock.id,
+                      staffName: hisExamBlock.staffName,
+                      examKind: hisExamBlock.examKind,
+                      startTime: hisExamBlock.startTime,
+                      endTime: hisExamBlock.endTime,
+                      isBusyBlocking: hisExamBlock.isBusyBlocking,
+                      hasAttendanceError: Boolean(getDoctorExamAttendanceConflict(hisExamBlock, attendanceRecords, staff)),
+                      items: [hisExamBlock],
+                    });
+                    return;
+                  }
+                  onAppointmentClick(appt);
+                };
+
+                const examCardBoxClass = isHisExam
+                  ? (hasConflict || isOutside
+                      ? 'bg-rose-50 border-rose-300 text-rose-800'
+                      : isWeekendExam
+                      ? 'bg-slate-50 border-dashed border-slate-300 text-slate-600'
+                      : hisExamBlock!.examKind === 'ADMISSION'
+                      ? 'bg-indigo-50/80 border-indigo-300 text-indigo-900'
+                      : hisExamBlock!.examKind === 'HEAD_REVIEW'
+                      ? 'bg-violet-50/80 border-violet-300 text-violet-900'
+                      : hisExamBlock!.examKind === 'DISCHARGE'
+                      ? 'bg-amber-50/80 border-amber-300 text-amber-900'
+                      : 'bg-sky-50/90 border-sky-300 text-sky-900')
+                  : '';
+
+                const examBarClass = isHisExam
+                  ? (hasConflict || isOutside
+                      ? 'bg-rose-500 border-rose-700 text-white animate-blink shadow-[0_0_20px_rgba(244,63,94,0.6)]'
+                      : isWeekendExam
+                      ? 'bg-slate-100 border-dashed border-2 border-slate-300 text-slate-500 shadow-none'
+                      : hisExamBlock!.examKind === 'ADMISSION'
+                      ? 'bg-indigo-50 border-indigo-400 text-indigo-900 shadow-xs'
+                      : hisExamBlock!.examKind === 'HEAD_REVIEW'
+                      ? 'bg-violet-50 border-violet-400 text-violet-900 shadow-xs'
+                      : hisExamBlock!.examKind === 'DISCHARGE'
+                      ? 'bg-amber-50 border-amber-400 text-amber-900 shadow-xs'
+                      : 'bg-sky-50 border-sky-400 text-sky-900 shadow-xs')
+                  : '';
 
                 return (
                   <tr key={appt.id} className={`hover:bg-slate-50 transition-all group min-h-[5rem] ${
                     isDeleted 
                       ? 'bg-slate-50/70 opacity-60 hover:opacity-85' 
-                      : (hasConflict || isOutside ? 'bg-rose-50/20' : '')
+                      : (hasConflict || isOutside ? 'bg-rose-50/20' : (isHisExam && isWeekendExam ? 'bg-slate-50/30' : ''))
                   }`}>
                     <td className={`p-3 font-medium text-slate-800 sticky left-0 ${stickyCellBg} ${stickyCellHover} z-20 border-r border-slate-100 w-[220px] min-w-[220px] max-w-[220px]`}>
                         <div className="flex flex-col">
                             <span className={`font-bold text-sm ${isDeleted ? 'text-slate-400 line-through' : 'text-primary'}`}>
-                              {patient?.name || 'Không yêu cầu BN'} {(() => {
+                              {patient?.name || hisExamBlock?.patientName || 'Không yêu cầu BN'} {(() => {
                                 if (isDeleted) {
                                   return <span className="text-rose-500 font-semibold no-underline text-xs ml-1">(Đã xóa)</span>;
                                 }
@@ -1958,25 +2031,35 @@ export const Timeline: React.FC<TimelineProps> = ({
                         </div>
                     </td>
                     <td 
-                      onClick={() => !isDeleted && onAppointmentClick(appt)}
+                      onClick={openRowDetail}
                       className={`p-3 sticky left-[500px] ${stickyCellBg} ${stickyCellHover} z-20 border-r border-slate-100 w-[220px] min-w-[220px] max-w-[220px] ${isDeleted ? 'cursor-default' : 'cursor-pointer hover:opacity-85 transition-opacity'}`}
                     >
                         <div className={`flex flex-col gap-1 p-2 rounded-xl border ${
                           isDeleted 
                             ? 'bg-slate-100/90 border-dashed border-slate-300 text-slate-500' 
+                            : isHisExam
+                            ? examCardBoxClass
                             : getProcedureColor(appt.procedureId).bg
                         }`}>
                             <div className="flex items-center justify-between gap-1 flex-wrap">
                               <span className={`font-bold text-xs ${
                                 isDeleted 
                                   ? 'text-slate-500 line-through' 
-                                  : (hasConflict || isOutside ? 'text-rose-700 font-extrabold' : getProcedureColor(appt.procedureId).text)
+                                  : (hasConflict || isOutside ? 'text-rose-700 font-extrabold' : (isHisExam ? '' : getProcedureColor(appt.procedureId).text))
                               }`}>
                                 {procedure?.name || (isDeleted ? 'Lịch trình đã xóa' : 'Lịch trình không rõ')}
                               </span>
                               {isDeleted ? (
                                 <span className="text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-full border shrink-0 bg-rose-50 text-rose-600 border-rose-200">
                                   ✕ Xóa lịch trình
+                                </span>
+                              ) : isHisExam ? (
+                                <span className={`text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-md border shrink-0 ${
+                                  isWeekendExam
+                                    ? 'bg-white text-slate-500 border-dashed border-slate-300'
+                                    : 'bg-white/90 text-indigo-700 border-indigo-200'
+                                }`}>
+                                  {examShortTag}
                                 </span>
                               ) : devItem && (
                                 <span className={`text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-full border shrink-0 ${
@@ -1986,6 +2069,12 @@ export const Timeline: React.FC<TimelineProps> = ({
                                 </span>
                               )}
                             </div>
+                            {isHisExam && hisExamBlock && (
+                              <div className="text-[10px] font-mono font-semibold text-slate-500 leading-tight">
+                                HIS: {hisExamBlock.sourceTime}
+                                {hisExamBlock.sourceDate !== hisExamBlock.date ? ` (${formatDateVi(hisExamBlock.sourceDate).slice(0, 5)})` : ''}
+                              </div>
+                            )}
                             {isOutside && (
                                 <div className="flex items-center gap-1 text-[10px] text-amber-600 font-black uppercase tracking-tight">
                                     <Clock size={11} /> Ngoài giờ HC
@@ -2021,7 +2110,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                           <span className="text-xs text-slate-300 font-medium">—</span>
                         ) : (
                           <div className="flex flex-col gap-1.5">
-                              <span className={`font-bold text-sm ${isDeleted ? 'text-slate-400 line-through' : (!staffMember ? 'text-amber-700' : 'text-slate-800')}`}>{staffMember?.name || 'Chờ phân KTV'}</span>
+                              <span className={`font-bold text-sm ${isDeleted ? 'text-slate-400 line-through' : (!staffMember && !hisExamBlock?.staffName ? 'text-amber-700' : 'text-slate-800')}`}>{staffMember?.name || hisExamBlock?.staffName || 'Chờ phân KTV'}</span>
                               {!staffMember && appt.orderedByStaffName && <span className="text-[11px] font-medium text-slate-500">BS chỉ định: {appt.orderedByStaffName}</span>}
                               {appt.assistant1Id && <span className={`text-xs ${isDeleted ? 'text-slate-400' : 'text-slate-500'}`}>Phụ 1: <span className={`font-medium ${isDeleted ? 'text-slate-400' : 'text-slate-700'}`}>{staff.find(s => s.id === appt.assistant1Id)?.name}</span></span>}
                               {appt.assistant2Id && <span className={`text-xs ${isDeleted ? 'text-slate-400' : 'text-slate-500'}`}>Phụ 2: <span className={`font-medium ${isDeleted ? 'text-slate-400' : 'text-slate-700'}`}>{staff.find(s => s.id === appt.assistant2Id)?.name}</span></span>}
@@ -2029,7 +2118,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                         )}
                     </td>
                     <td className={`p-3 text-center font-mono sticky left-[920px] ${stickyCellBg} ${stickyCellHover} z-20 text-sm font-semibold border-r border-slate-100 w-[110px] min-w-[110px] max-w-[110px] ${isDeleted ? 'text-slate-400 line-through' : ''}`}>
-                        {displayStartTime} - {displayEndTime}
+                        {isWeekendExam ? displayStartTime : `${displayStartTime} - ${displayEndTime}`}
                     </td>
                     <td className={`p-3 text-center sticky left-[1030px] ${stickyCellBg} ${stickyCellHover} z-20 border-r border-slate-100 w-[110px] min-w-[110px] max-w-[110px] shadow-[2px_0_5px_rgba(0,0,0,0.05)]`}>
                        {isTimeOnlySupportAppt ? (
@@ -2038,12 +2127,14 @@ export const Timeline: React.FC<TimelineProps> = ({
                          <span className={`px-2.5 py-1 rounded text-xs font-bold border ${isDeleted ? 'bg-slate-100 text-slate-400 border-slate-200' : 'bg-indigo-50 text-indigo-700 border-indigo-100'}`}>
                             {appt.assignedMachineId.replace(/-/g, '')}
                          </span>
+                       ) : isHisExam ? (
+                         <span className="text-[10px] font-bold text-slate-400">HIS</span>
                        ) : null}
                     </td>
                     <td className="p-0 relative bg-slate-50/20">
                       <div className="relative h-full w-full" style={{ width: timelineWidth }}>
                         {renderTimeRuler(false)}
-                        {!isDeleted && procedure?.restMinutes ? (
+                        {!isDeleted && !isHisExam && procedure?.restMinutes ? (
                           <div 
                             className="absolute top-1/2 -translate-y-1/2 rounded-r-lg border-y-2 border-r-2 border-slate-200 bg-slate-200/50 flex items-center overflow-hidden z-0 pointer-events-none"
                             style={{ left: left + cardWidth - 4, width: minutesToPixels(procedure.restMinutes, pixelsPerMinute) + 4, height: 38 }}
@@ -2052,14 +2143,22 @@ export const Timeline: React.FC<TimelineProps> = ({
                           </div>
                         ) : null}
                         <div 
-                          onClick={() => !isDeleted ? onAppointmentClick(appt) : undefined} 
+                          onClick={openRowDetail} 
                           className={`absolute top-1/2 -translate-y-1/2 rounded-lg border shadow-xs flex items-center justify-center px-2 transition-all z-10 ${
                             isDeleted 
                               ? 'bg-slate-200/50 text-slate-500 border-dashed border-2 border-slate-400 opacity-40 shadow-none cursor-default backdrop-blur-[1px] hover:opacity-75' 
+                              : isHisExam
+                              ? `cursor-pointer hover:z-30 hover:scale-[1.02] hover:shadow-md ${examBarClass}`
                               : `cursor-pointer hover:z-30 hover:scale-[1.02] hover:shadow-md ${getBarColor(appt.procedureId, hasConflict ? 'CONFLICT' : appt.status, isOutside, procedures.find(p => p.id === appt.procedureId)?.isIndependent, !currentDept || appt.deptId === currentDept.id)}`
                           }`} 
                           style={{ left, width: cardWidth, minWidth: 'max-content', height: 38 }}
-                          title={isDeleted ? `[ĐÃ XÓA LỊCH TRÌNH] ${displayStartTime} - ${displayEndTime}: ${procedureName}` : `${displayStartTime} - ${displayEndTime}: ${procedureName}`}
+                          title={
+                            isDeleted
+                              ? `[ĐÃ XÓA LỊCH TRÌNH] ${displayStartTime} - ${displayEndTime}: ${procedureName}`
+                              : isHisExam && hisExamBlock
+                              ? `${procedureName} • BS: ${hisExamBlock.staffName} • HIS: ${hisExamBlock.sourceTime}${isWeekendExam ? ' (Phiếu cuối tuần — không chặn giờ)' : ` (${hisExamBlock.durationMinutes}p)`}${hisExamBlock.hisRecordId ? ` • Phiếu: ${hisExamBlock.hisRecordId}` : ''}`
+                              : `${displayStartTime} - ${displayEndTime}: ${procedureName}`
+                          }
                         >
                           {/* Giờ bắt đầu cho ra bên ngoài và ở phía trước thẻ */}
                           <div className="absolute right-[calc(100%+4px)] top-1/2 -translate-y-1/2 select-none z-20 flex items-center pointer-events-none">
@@ -2082,17 +2181,19 @@ export const Timeline: React.FC<TimelineProps> = ({
                           </span>
 
                           {/* Giờ kết thúc cho ra bên ngoài và ở phía sau thẻ */}
-                          <div className="absolute left-[calc(100%+4px)] top-1/2 -translate-y-1/2 select-none z-20 flex items-center pointer-events-none">
-                            <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold whitespace-nowrap shadow-2xs border ${
-                              isDeleted 
-                                ? 'bg-slate-100 text-slate-400 border-dashed border-slate-300 opacity-60'
-                                : (hasConflict || isOutside 
-                                    ? 'bg-rose-50 text-rose-700 border-rose-200' 
-                                    : 'bg-white/95 text-slate-700 border-slate-200/90')
-                            }`}>
-                              {displayEndTime}
-                            </span>
-                          </div>
+                          {!isWeekendExam && (
+                            <div className="absolute left-[calc(100%+4px)] top-1/2 -translate-y-1/2 select-none z-20 flex items-center pointer-events-none">
+                              <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold whitespace-nowrap shadow-2xs border ${
+                                isDeleted 
+                                  ? 'bg-slate-100 text-slate-400 border-dashed border-slate-300 opacity-60'
+                                  : (hasConflict || isOutside 
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200' 
+                                      : 'bg-white/95 text-slate-700 border-slate-200/90')
+                              }`}>
+                                {displayEndTime}
+                              </span>
+                            </div>
+                          )}
                         </div>
                       </div>
                     </td>
@@ -2152,6 +2253,86 @@ export const Timeline: React.FC<TimelineProps> = ({
             isSavingSnapshot={isSavingSnapshot}
             onUndoChange={onUndoAppointmentChange}
           />
+        )}
+        {selectedExamGroup && (
+          <div
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-[260] flex items-center justify-center p-4"
+            onClick={() => setSelectedExamGroup(null)}
+          >
+            <div
+              className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg max-h-[80vh] flex flex-col overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between bg-slate-50/70">
+                <div>
+                  <h4 className="font-black text-sm text-slate-800 flex items-center gap-2">
+                    <Stethoscope size={15} className="text-indigo-600" />
+                    <span>{getDoctorExamKindLabel(selectedExamGroup.examKind).toUpperCase()}</span>
+                    <span className="font-mono text-indigo-700">
+                      {selectedExamGroup.isBusyBlocking ? `${selectedExamGroup.startTime}–${selectedExamGroup.endTime}` : selectedExamGroup.startTime}
+                    </span>
+                  </h4>
+                  <p className="text-xs text-slate-500 font-semibold mt-0.5">
+                    {selectedExamGroup.staffName} ·{' '}
+                    {selectedExamGroup.isBusyBlocking ? 'Chỉ cảnh báo khi trùng thủ thuật' : 'Phiếu cuối tuần — chỉ biểu thị, không chặn giờ'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedExamGroup(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="p-4 overflow-y-auto space-y-2">
+                {selectedExamGroup.items.map(item => {
+                  const attError = getDoctorExamAttendanceConflict(item, attendanceRecords, staff);
+                  const activeAppts = dayAppts.filter(a => a && !a.isDeleted);
+                  const procConflicts = getDoctorExamProcedureConflicts(item, activeAppts, procedures, patients);
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-3 rounded-xl border text-xs space-y-1 ${
+                        attError ? 'border-rose-300 bg-rose-50/70' : procConflicts.length > 0 ? 'border-amber-300 bg-amber-50/70' : 'border-slate-200 bg-slate-50/60'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-black text-slate-800">{item.patientName}</span>
+                        <span className="font-mono text-[11px] font-bold text-slate-600 bg-white px-2 py-0.5 rounded border border-slate-200">
+                          HIS: {item.sourceTime}
+                        </span>
+                      </div>
+                      {attError && (
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-700 bg-rose-100/90 border border-rose-200 px-2 py-1 rounded-lg">
+                          <AlertTriangle size={12} className="shrink-0" />
+                          <span>Lỗi: {attError}</span>
+                        </div>
+                      )}
+                      {procConflicts.map((pc, idx) => (
+                        <div key={`${pc.apptId}_${idx}`} className="flex items-center gap-1.5 text-[11px] font-bold text-amber-800 bg-amber-100/90 border border-amber-200 px-2 py-1 rounded-lg">
+                          <AlertTriangle size={12} className="shrink-0" />
+                          <span>{pc.message}</span>
+                        </div>
+                      ))}
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500 font-medium">
+                        {item.hisRecordId && <span>Số phiếu: <strong className="text-slate-700">{item.hisRecordId}</strong></span>}
+                        {item.sourceDate !== item.date && (
+                          <span>Ghi ngày: <strong className="text-slate-700">{item.sourceDate}</strong> → Hiển thị ngày: <strong className="text-slate-700">{item.date}</strong></span>
+                        )}
+                        <span>Thời lượng: <strong className="text-slate-700">{item.isBusyBlocking ? `${item.durationMinutes} phút (chặn trùng)` : 'Không chặn giờ'}</strong></span>
+                      </div>
+                      {item.note && (
+                        <div className="text-[11px] text-slate-600 bg-white rounded-lg p-2 border border-slate-200/80 whitespace-pre-wrap break-words">
+                          {item.note}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
         )}
       </div>
     );

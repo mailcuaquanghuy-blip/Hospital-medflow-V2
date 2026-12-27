@@ -663,7 +663,7 @@ const syncDoctorExams = ({
   workingDeptName,
   exams,
   admissionMinutes = 3,
-  dailyMinutes = 3,
+  dailyMinutes = 5,
   dischargeMinutes = 2,
   headReviewMinutes = 1,
   apiKey = null
@@ -731,7 +731,7 @@ const syncDoctorExams = ({
   -d '{
     "workingDeptId": "${currentDeptId || 'dept_lao'}",
     "admissionMinutes": 3,
-    "dailyMinutes": 3,
+    "dailyMinutes": 5,
     "dischargeMinutes": 2,
     "headReviewMinutes": 1,
     "exams": [
@@ -1527,7 +1527,7 @@ const syncDoctorExams = ({
                           </div>
                           <p className="text-slate-600">
                             Nhận <span className="font-mono">{'{ workingDeptId, admissionMinutes, dailyMinutes, dischargeMinutes, headReviewMinutes, exams[] }'}</span> (tối đa 500 phiếu/lần).
-                            Lưu tách biệt khỏi thủ thuật BN (không ảnh hưởng dữ liệu cũ): <strong>Vào viện 3 phút</strong> &amp; <strong>Hàng ngày 3 phút</strong> (chặn trước — thủ thuật cùng khoa phải làm sau giờ khám này trên BN đó), <strong>BS trưởng khoa khám lại 1 phút</strong> (<span className="font-mono">isHeadReview</span> hoặc tự nhận diện phiếu phát sinh khác BS / ghi chú trống), <strong>Ra viện 2 phút</strong>;
+                            Lưu tách biệt khỏi thủ thuật BN (không ảnh hưởng dữ liệu cũ): <strong>Vào viện 3 phút</strong> &amp; <strong>Hàng ngày 5 phút</strong> (chặn trước — thủ thuật cùng khoa phải làm sau giờ khám này trên BN đó), <strong>BS trưởng khoa khám lại 1 phút</strong> (<span className="font-mono">isHeadReview</span> hoặc tự nhận diện phiếu phát sinh khác BS / ghi chú trống), <strong>Ra viện 2 phút</strong>; chỉ cảnh báo khi giờ khám trùng <strong>thủ thuật</strong> (giờ khám trùng giờ khám không cảnh báo);
                             phiếu có đuôi giây <span className="font-mono">:01</span> (T7) / <span className="font-mono">:02</span> (CN) chuyển sang hiển thị cuối tuần và <strong>không chặn giờ bận</strong>.
                             Hỗ trợ đọc lại qua <span className="font-mono">GET /api/ext/doctor-exams?date=YYYY-MM-DD</span>.
                           </p>

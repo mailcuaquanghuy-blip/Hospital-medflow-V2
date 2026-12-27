@@ -3339,7 +3339,7 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
       };
 
       const admissionMinutes = clampMinutes(body?.admissionMinutes, 3);
-      const dailyMinutes = clampMinutes(body?.dailyMinutes, 3);
+      const dailyMinutes = clampMinutes(body?.dailyMinutes, 5);
       const dischargeMinutes = clampMinutes(body?.dischargeMinutes, 2);
       const headReviewMinutes = clampMinutes(body?.headReviewMinutes, 1);
 

@@ -40,7 +40,7 @@ export interface DoctorExamSyncDurations {
 
 export const DEFAULT_DOCTOR_EXAM_DURATIONS: DoctorExamSyncDurations = {
   admissionMinutes: 3,
-  dailyMinutes: 3,
+  dailyMinutes: 5,
   dischargeMinutes: 2,
   headReviewMinutes: 1,
 };
