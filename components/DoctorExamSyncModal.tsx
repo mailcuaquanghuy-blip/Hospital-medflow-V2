@@ -4,7 +4,7 @@ import {
   Stethoscope, X, RefreshCw, CheckCircle2, AlertTriangle, Code2, Copy, Check,
   CalendarRange, Loader2, ShieldCheck, Info, Save
 } from 'lucide-react';
-import { Department, DoctorExamBlock, DoctorExamKind, Patient, Staff } from '../types';
+import { AttendanceRecord, Department, DoctorExamBlock, DoctorExamKind, Patient, Staff } from '../types';
 import { DateInput } from './DateInput';
 import { formatPatientDateDdMmYyyy } from '../utils/hisSyncUtils';
 import { fetchSupabaseDoctorExamsByIds, saveSupabaseBatch } from '../utils/supabaseService';
@@ -14,19 +14,23 @@ import {
   DoctorExamBridgeStatus,
   DoctorExamSyncIncomingBatch,
   DoctorExamSyncPlan,
+  DoctorExamSyncScope,
   buildDoctorExamCandidates,
   diffDoctorExamCandidates,
   isValidIsoDateStr,
 } from '../utils/doctorExamSyncUtils';
-import { getDoctorExamKindLabel } from '../utils/timeUtils';
+import { getDoctorExamKindLabel, getDoctorExamAttendanceConflict } from '../utils/timeUtils';
+import { LogOut } from 'lucide-react';
 
 interface DoctorExamSyncModalProps {
   isOpen: boolean;
   onClose: () => void;
   patients: Patient[];
   staff: Staff[];
+  attendanceRecords?: AttendanceRecord[];
   currentDept: Department | null;
   activeDate: string;
+  initialScope?: DoctorExamSyncScope;
   incomingBatch: DoctorExamSyncIncomingBatch | null;
   bridgeStatus?: DoctorExamBridgeStatus;
   onRequestReset?: () => void;
@@ -58,13 +62,16 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
   onClose,
   patients,
   staff,
+  attendanceRecords = [],
   currentDept,
   activeDate,
+  initialScope = 'TREATMENT',
   incomingBatch,
   bridgeStatus,
   onRequestReset,
   onSyncCompleted,
 }) => {
+  const [syncScope, setSyncScope] = useState<DoctorExamSyncScope>(initialScope);
   const [fromDate, setFromDate] = useState<string>(activeDate);
   const [toDate, setToDate] = useState<string>(activeDate);
   const [dateError, setDateError] = useState<string | null>(null);
@@ -79,6 +86,18 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showBridgeGuide, setShowBridgeGuide] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  const isDischargeMode = syncScope === 'DISCHARGE';
+
+  // Sync scope when modal opens or when an incoming batch specifies a scope
+  useEffect(() => {
+    if (!isOpen) return;
+    if (incomingBatch?.syncScope === 'DISCHARGE' || incomingBatch?.syncScope === 'TREATMENT') {
+      setSyncScope(incomingBatch.syncScope);
+    } else if (!hasRequested) {
+      setSyncScope(initialScope);
+    }
+  }, [isOpen, initialScope, incomingBatch?.syncScope]);
 
   // Sync default dates whenever modal opens fresh
   useEffect(() => {
@@ -107,6 +126,20 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
     setSaveError(null);
     setPreviewFilter('ACTIONABLE');
   }, [isOpen]);
+
+  const handleSwitchScope = (nextScope: DoctorExamSyncScope) => {
+    if (nextScope === syncScope) return;
+    setSyncScope(nextScope);
+    setHasRequested(false);
+    setIsWaitingTimedOut(false);
+    setDateError(null);
+    setAnalyzeError(null);
+    setSyncPlan(null);
+    setSaveSuccessMsg(null);
+    setSaveError(null);
+    setPreviewFilter('ACTIONABLE');
+    onRequestReset?.();
+  };
 
   // Timeout notice if extension doesn't reply within 5s after user clicks sync
   useEffect(() => {
@@ -139,6 +172,11 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
       ? incomingBatch.toDate
       : toDate;
 
+    const effScope: DoctorExamSyncScope =
+      incomingBatch.syncScope === 'DISCHARGE' || incomingBatch.syncScope === 'TREATMENT'
+        ? incomingBatch.syncScope
+        : syncScope;
+
     (async () => {
       try {
         const { candidates, skippedResults, total } = await buildDoctorExamCandidates({
@@ -148,6 +186,7 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
           currentDept,
           fromDate: effFrom,
           toDate: effTo,
+          syncScope: effScope,
           durations: DEFAULT_DOCTOR_EXAM_DURATIONS,
         });
         if (cancelled) return;
@@ -178,7 +217,7 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, incomingBatch, patients, staff, currentDept?.id]);
+  }, [isOpen, incomingBatch, patients, staff, currentDept?.id, syncScope]);
 
   const validateRange = (): string | null => {
     if (!fromDate || !isValidIsoDateStr(fromDate)) return 'Vui lòng chọn Từ ngày hợp lệ.';
@@ -223,7 +262,8 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
 
     const payload = {
       type: 'MEDFLOW_REQUEST_DOCTOR_EXAMS_SYNC',
-      requestId: `docexam_${Date.now()}`,
+      requestId: `${isDischargeMode ? 'disexam' : 'docexam'}_${Date.now()}`,
+      syncScope,
       deptId: currentDept?.id || '',
       deptName: currentDept?.name || '',
       fromDate,
@@ -304,22 +344,30 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
     <div className="fixed inset-0 z-[220] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
       <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-200">
         {/* Header */}
-        <div className="px-6 py-4 bg-gradient-to-r from-emerald-600 to-teal-600 text-white flex items-center justify-between shrink-0">
+        <div className={`px-6 py-4 text-white flex items-center justify-between shrink-0 transition-colors ${
+          isDischargeMode
+            ? 'bg-gradient-to-r from-rose-600 to-pink-600'
+            : 'bg-gradient-to-r from-emerald-600 to-teal-600'
+        }`}>
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-10 h-10 rounded-2xl bg-white/15 flex items-center justify-center shrink-0">
-              <Stethoscope size={21} />
+              {isDischargeMode ? <LogOut size={20} /> : <Stethoscope size={21} />}
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="font-black text-base tracking-tight uppercase">Đồng bộ giờ khám bác sĩ (HIS)</h3>
+                <h3 className="font-black text-base tracking-tight uppercase">
+                  {isDischargeMode ? 'Đồng bộ giờ kết thúc / ra viện (RV)' : 'Đồng bộ giờ khám bác sĩ (HIS)'}
+                </h3>
                 {currentDept && (
                   <span className="px-2 py-0.5 rounded-lg bg-white/20 text-[11px] font-bold">
                     {currentDept.name}
                   </span>
                 )}
               </div>
-              <p className="text-emerald-50 text-xs mt-0.5">
-                Chọn khoảng ngày để Extension gửi phiếu điều trị lên MedFlow tính giờ tránh bác sĩ (không sửa dữ liệu thủ thuật hiện có).
+              <p className="text-white/90 text-xs mt-0.5">
+                {isDischargeMode
+                  ? 'Dành riêng cho tab Bệnh nhân kết thúc trên VNPT-HIS — không ghi đè dữ liệu giờ khám điều trị đã lưu.'
+                  : 'Chọn khoảng ngày để Extension gửi phiếu điều trị lên MedFlow tính giờ tránh bác sĩ (tách riêng với giờ kết thúc).'}
               </p>
             </div>
           </div>
@@ -335,6 +383,43 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
 
         {/* Body */}
         <div className="p-5 overflow-y-auto flex-1 space-y-4">
+          {/* Mode Switcher: TREATMENT vs DISCHARGE */}
+          <div className="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-100 border border-slate-200">
+            <button
+              type="button"
+              onClick={() => handleSwitchScope('TREATMENT')}
+              className={`flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                !isDischargeMode
+                  ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200'
+                  : 'text-slate-600 hover:text-slate-800'
+              }`}
+            >
+              <Stethoscope size={15} className={!isDischargeMode ? 'text-emerald-600' : 'text-slate-400'} />
+              <span>Giờ khám điều trị (VV, KB, TK, :01/:02)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchScope('DISCHARGE')}
+              className={`flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                isDischargeMode
+                  ? 'bg-white text-rose-700 shadow-xs border border-rose-200'
+                  : 'text-slate-600 hover:text-slate-800'
+              }`}
+            >
+              <LogOut size={15} className={isDischargeMode ? 'text-rose-600' : 'text-slate-400'} />
+              <span>Giờ kết thúc / Ra viện (RV)</span>
+            </button>
+          </div>
+
+          {isDischargeMode && (
+            <div className="px-3.5 py-2.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2">
+              <Info size={15} className="shrink-0 mt-0.5 text-rose-600" />
+              <span>
+                Hãy chuyển tab trên VNPT-HIS sang <strong>Bệnh nhân kết thúc</strong> trước khi bấm đồng bộ.
+                Dữ liệu giờ khám điều trị (<strong>VV, KB, TK, :01/:02</strong>) đã lưu sẽ được giữ nguyên.
+              </span>
+            </div>
+          )}
           {/* Date Range Picker */}
           <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -405,10 +490,18 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
                 type="button"
                 onClick={handleRequestSync}
                 disabled={isAnalyzing || isSaving}
-                className="flex items-center justify-center gap-2 px-5 h-[36px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider shadow-sm transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
+                className={`flex items-center justify-center gap-2 px-5 h-[36px] rounded-xl text-white text-xs font-black uppercase tracking-wider shadow-sm transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap ${
+                  isDischargeMode
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
               >
                 <RefreshCw size={14} className={hasRequested && !incomingBatch && bridgeStatus?.status !== 'error' ? 'animate-spin' : ''} />
-                <span>{incomingBatch ? 'Gửi lại yêu cầu' : 'Đồng bộ từ Extension'}</span>
+                <span>
+                  {incomingBatch
+                    ? 'Gửi lại yêu cầu'
+                    : (isDischargeMode ? 'Đồng bộ giờ kết thúc' : 'Đồng bộ giờ khám')}
+                </span>
               </button>
             </div>
 
@@ -422,24 +515,29 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
             {/* Active Rules Summary */}
             <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center gap-1.5 text-[11px]">
               <span className="font-bold text-slate-500 mr-1 flex items-center gap-1">
-                <ShieldCheck size={13} className="text-emerald-600" />
+                <ShieldCheck size={13} className={isDischargeMode ? 'text-rose-600' : 'text-emerald-600'} />
                 Quy tắc tính giờ:
               </span>
-              <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.ADMISSION}`}>
-                VV: {DEFAULT_DOCTOR_EXAM_DURATIONS.admissionMinutes}p (chặn đầu ngày)
-              </span>
-              <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.DAILY}`}>
-                KB: {DEFAULT_DOCTOR_EXAM_DURATIONS.dailyMinutes}p (chặn đầu ngày)
-              </span>
-              <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.HEAD_REVIEW}`}>
-                TK: {DEFAULT_DOCTOR_EXAM_DURATIONS.headReviewMinutes}p
-              </span>
-              <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.DISCHARGE}`}>
-                RV: {DEFAULT_DOCTOR_EXAM_DURATIONS.dischargeMinutes}p
-              </span>
-              <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.WEEKEND_SAT}`}>
-                :01 / :02 cuối tuần (chỉ biểu thị)
-              </span>
+              {!isDischargeMode ? (
+                <>
+                  <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.ADMISSION}`}>
+                    VV: {DEFAULT_DOCTOR_EXAM_DURATIONS.admissionMinutes}p (chặn đầu ngày)
+                  </span>
+                  <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.DAILY}`}>
+                    KB: {DEFAULT_DOCTOR_EXAM_DURATIONS.dailyMinutes}p (chặn đầu ngày)
+                  </span>
+                  <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.HEAD_REVIEW}`}>
+                    TK: {DEFAULT_DOCTOR_EXAM_DURATIONS.headReviewMinutes}p
+                  </span>
+                  <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.WEEKEND_SAT}`}>
+                    :01 / :02 cuối tuần (chỉ biểu thị)
+                  </span>
+                </>
+              ) : (
+                <span className={`px-2 py-0.5 rounded-md border font-bold ${KIND_BADGE_STYLE.DISCHARGE}`}>
+                  RV (khám ra viện / kết thúc): {DEFAULT_DOCTOR_EXAM_DURATIONS.dischargeMinutes}p — tránh giờ BS ra viện
+                </span>
+              )}
             </div>
           </div>
 
@@ -536,6 +634,21 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
                 </div>
               </div>
 
+              {(() => {
+                const attendanceErrorCount = syncPlan.results.filter(
+                  r => r.record && Boolean(getDoctorExamAttendanceConflict(r.record, attendanceRecords, staff))
+                ).length;
+                if (attendanceErrorCount === 0) return null;
+                return (
+                  <div className="px-3.5 py-2.5 rounded-2xl bg-rose-50 border border-rose-300 text-rose-800 text-xs flex items-center gap-2 font-bold">
+                    <AlertTriangle size={15} className="text-rose-600 shrink-0" />
+                    <span>
+                      Phát hiện <strong>{attendanceErrorCount}</strong> phiếu bác sĩ khám trùng ngày/buổi nghỉ (đã loại trừ phiếu cuối tuần đuôi :01/:02). Vui lòng kiểm tra trước khi lưu.
+                    </span>
+                  </div>
+                );
+              })()}
+
               {/* Kind Breakdown + Filter Tabs */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
@@ -600,8 +713,15 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
                           </td>
                         </tr>
                       ) : (
-                        filteredRows.map((row) => (
-                          <tr key={`${row.index}_${row.id || 'skip'}`} className="hover:bg-slate-50/80">
+                        filteredRows.map((row) => {
+                          const rowAttError = row.record
+                            ? getDoctorExamAttendanceConflict(row.record, attendanceRecords, staff)
+                            : null;
+                          return (
+                          <tr
+                            key={`${row.index}_${row.id || 'skip'}`}
+                            className={rowAttError ? 'bg-rose-50/70 hover:bg-rose-50' : 'hover:bg-slate-50/80'}
+                          >
                             <td className="px-3 py-2 whitespace-nowrap font-semibold text-slate-700">
                               {row.date ? formatPatientDateDdMmYyyy(row.date) : (row.sourceDate ? formatPatientDateDdMmYyyy(row.sourceDate) : '—')}
                               {row.sourceDate && row.date && row.sourceDate !== row.date && (
@@ -647,36 +767,45 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
                               {row.staffName || '—'}
                             </td>
                             <td className="px-3 py-2">
-                              {row.status === 'created' && (
-                                <span className="inline-flex px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-700 text-[10px] font-black">
-                                  Mới
-                                </span>
-                              )}
-                              {row.status === 'updated' && (
-                                <span className="inline-flex px-2 py-0.5 rounded-md bg-sky-100 text-sky-700 text-[10px] font-black">
-                                  Cập nhật
-                                </span>
-                              )}
-                              {row.status === 'unchanged' && (
-                                <span className="inline-flex px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[10px] font-bold">
-                                  Không đổi
-                                </span>
-                              )}
-                              {row.status === 'skipped' && (
-                                <div className="space-y-0.5">
-                                  <span className="inline-flex px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-black">
-                                    Bỏ qua
+                              <div className="space-y-0.5">
+                                {row.status === 'created' && (
+                                  <span className="inline-flex px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-700 text-[10px] font-black">
+                                    Mới
                                   </span>
-                                  {row.reason && (
-                                    <div className="text-[10px] text-amber-700 leading-tight max-w-[220px]">
-                                      {row.reason}
-                                    </div>
-                                  )}
-                                </div>
-                              )}
+                                )}
+                                {row.status === 'updated' && (
+                                  <span className="inline-flex px-2 py-0.5 rounded-md bg-sky-100 text-sky-700 text-[10px] font-black">
+                                    Cập nhật
+                                  </span>
+                                )}
+                                {row.status === 'unchanged' && (
+                                  <span className="inline-flex px-2 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[10px] font-bold">
+                                    Không đổi
+                                  </span>
+                                )}
+                                {row.status === 'skipped' && (
+                                  <>
+                                    <span className="inline-flex px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-black">
+                                      Bỏ qua
+                                    </span>
+                                    {row.reason && (
+                                      <div className="text-[10px] text-amber-700 leading-tight max-w-[220px]">
+                                        {row.reason}
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+                                {rowAttError && (
+                                  <div className="flex items-start gap-1 text-[10px] font-bold text-rose-700 leading-tight max-w-[220px]">
+                                    <AlertTriangle size={11} className="shrink-0 mt-0.5" />
+                                    <span>Lỗi: {rowAttError}</span>
+                                  </div>
+                                )}
+                              </div>
                             </td>
                           </tr>
-                        ))
+                          );
+                        })
                       )}
                     </tbody>
                   </table>

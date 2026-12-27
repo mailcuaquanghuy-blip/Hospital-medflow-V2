@@ -28,6 +28,83 @@ export const getDoctorExamKindLabel = (kind: DoctorExamKind): string => {
   }
 };
 
+/**
+ * Checks whether a doctor exam block falls on a day/shift where the doctor is marked off
+ * or on a department holiday without DUTY status.
+ * Weekend marker notes (:01 / :02, WEEKEND_SAT / WEEKEND_SUN) are strictly exempted.
+ */
+export const getDoctorExamAttendanceConflict = (
+  block: DoctorExamBlock | null | undefined,
+  attendanceRecords: AttendanceRecord[] | undefined,
+  staffList?: Staff[]
+): string | null => {
+  if (!block) return null;
+  const sourceTime = block.sourceTime || '';
+  if (
+    block.examKind === 'WEEKEND_SAT' ||
+    block.examKind === 'WEEKEND_SUN' ||
+    !block.isBusyBlocking ||
+    sourceTime.endsWith(':01') ||
+    sourceTime.endsWith(':02')
+  ) {
+    return null;
+  }
+  if (!attendanceRecords || attendanceRecords.length === 0) return null;
+
+  const examDate = block.date || block.sourceDate;
+  if (!examDate) return null;
+
+  const sMember = staffList ? getStaffFromCache(staffList, block.staffId) : undefined;
+  const deptId = sMember?.deptId || block.deptId;
+  const doctorName = block.staffName || sMember?.name || 'Bác sĩ';
+  const kindLabel = getDoctorExamKindLabel(block.examKind);
+
+  const isHoliday = attendanceRecords.some(
+    r =>
+      (r.staffId === `holiday_dept_${deptId}` || r.staffId === `holiday_${deptId}`) &&
+      r.date === examDate &&
+      r.status === AttendanceStatus.OFF_FULL
+  );
+
+  const attendance = attendanceRecords.find(
+    r => r.staffId === block.staffId && r.date === examDate
+  );
+
+  if (isHoliday) {
+    if (!attendance || attendance.status !== AttendanceStatus.DUTY) {
+      return `Ngày nghỉ toàn khoa — ${doctorName} không trực (${kindLabel} ${block.startTime})`;
+    }
+    return null;
+  }
+
+  if (!attendance) return null;
+
+  if (attendance.status === AttendanceStatus.OFF_FULL) {
+    return `${doctorName} nghỉ cả ngày (${kindLabel} ${block.startTime})`;
+  }
+
+  const startMin = timeStringToMinutes(block.startTime);
+  const endMin = Math.max(startMin + 1, timeStringToMinutes(block.endTime));
+
+  if (attendance.status === AttendanceStatus.OFF_MORNING) {
+    const shift1 = OFFICE_SHIFTS[0];
+    const s1Start = timeStringToMinutes(shift1.start);
+    const s1End = timeStringToMinutes(shift1.end);
+    if (Math.max(startMin, s1Start) < Math.min(endMin, s1End)) {
+      return `${doctorName} nghỉ sáng (${kindLabel} ${block.startTime})`;
+    }
+  } else if (attendance.status === AttendanceStatus.OFF_AFTERNOON) {
+    const shift2 = OFFICE_SHIFTS[1];
+    const s2Start = timeStringToMinutes(shift2.start);
+    const s2End = timeStringToMinutes(shift2.end);
+    if (Math.max(startMin, s2Start) < Math.min(endMin, s2End)) {
+      return `${doctorName} nghỉ chiều (${kindLabel} ${block.startTime})`;
+    }
+  }
+
+  return null;
+};
+
 const timeStringToMinutesCache = new Map<string, number>();
 const minutesToTimeStringCache = new Map<number, string>();
 

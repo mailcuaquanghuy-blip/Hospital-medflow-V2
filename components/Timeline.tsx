@@ -2,7 +2,7 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { Staff, Appointment, AppointmentStatus, Procedure, Patient, TimelineViewMode, Department, DepartmentType, UserAccount, UserRole, ScheduleSnapshot, AttendanceRecord, ConflictDetail, DoctorExamBlock, DoctorExamKind } from '../types';
 import { BUSINESS_HOURS, DEPARTMENTS } from '../constants';
-import { timeStringToMinutes, minutesToPixels, calculateAge, isInsideOfficeHours, getRoleLabel, minutesToTimeString, checkConflict, getLocalDateString, getPatientDischargeTag, getDoctorExamKindLabel } from '../utils/timeUtils';
+import { timeStringToMinutes, minutesToPixels, calculateAge, isInsideOfficeHours, getRoleLabel, minutesToTimeString, checkConflict, getLocalDateString, getPatientDischargeTag, getDoctorExamKindLabel, getDoctorExamAttendanceConflict } from '../utils/timeUtils';
 import { Zap, User, UserCog, Monitor, Filter, FilterX, Calendar, Bed, Clock, Search, Check, ChevronDown, ChevronUp, Printer, Building2, AlertTriangle, Info, Plus, RefreshCw, FileText, Link2, ArrowUpDown, History, CheckCircle2, BookmarkCheck, Loader2, X, Stethoscope } from 'lucide-react';
 import { downloadCSV, copyTableToClipboard } from '../utils/csvUtils';
 import { getBaselineAppointments, getAllBaselineAppointments, setSessionBaseline, calculateDeviations, DeviationItem, formatDateVi } from '../utils/scheduleHistoryUtils';
@@ -676,14 +676,17 @@ export const Timeline: React.FC<TimelineProps> = ({
       startTime: string;
       endTime: string;
       isBusyBlocking: boolean;
+      hasAttendanceError: boolean;
       items: DoctorExamBlock[];
     }>();
 
     dayDoctorExams.forEach(b => {
       const key = `${b.staffId}|${b.startTime}|${b.examKind}`;
+      const hasErr = Boolean(getDoctorExamAttendanceConflict(b, attendanceRecords, staff));
       const existing = map.get(key);
       if (existing) {
         if (b.endTime > existing.endTime) existing.endTime = b.endTime;
+        if (hasErr) existing.hasAttendanceError = true;
         existing.items.push(b);
       } else {
         map.set(key, {
@@ -694,6 +697,7 @@ export const Timeline: React.FC<TimelineProps> = ({
           startTime: b.startTime,
           endTime: b.endTime,
           isBusyBlocking: b.isBusyBlocking,
+          hasAttendanceError: hasErr,
           items: [b],
         });
       }
@@ -704,7 +708,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       if (tCmp !== 0) return tCmp;
       return a.staffName.localeCompare(b.staffName, 'vi');
     });
-  }, [dayDoctorExams]);
+  }, [dayDoctorExams, attendanceRecords, staff]);
 
   const filteredAppointments = useMemo(() => {
     // Only process appointments for the current active date that belong to currentDept or related specialties
@@ -1462,27 +1466,34 @@ export const Timeline: React.FC<TimelineProps> = ({
                   : group.examKind === 'WEEKEND_SUN'
                   ? 'CN'
                   : 'KB';
-              const chipStyle =
-                group.examKind === 'ADMISSION'
-                  ? 'bg-indigo-100/80 text-indigo-800 border-indigo-300'
-                  : group.examKind === 'HEAD_REVIEW'
-                  ? 'bg-violet-100/80 text-violet-800 border-violet-300'
-                  : group.examKind === 'DISCHARGE'
-                  ? 'bg-amber-100/80 text-amber-900 border-amber-300'
-                  : !group.isBusyBlocking
-                  ? 'bg-white text-slate-600 border-dashed border-slate-300'
-                  : 'bg-slate-100 text-slate-700 border-slate-300';
+              const chipStyle = group.hasAttendanceError
+                ? 'bg-rose-100 text-rose-800 border-rose-400 ring-1 ring-rose-300'
+                : group.examKind === 'ADMISSION'
+                ? 'bg-indigo-100/80 text-indigo-800 border-indigo-300'
+                : group.examKind === 'HEAD_REVIEW'
+                ? 'bg-violet-100/80 text-violet-800 border-violet-300'
+                : group.examKind === 'DISCHARGE'
+                ? 'bg-amber-100/80 text-amber-900 border-amber-300'
+                : !group.isBusyBlocking
+                ? 'bg-white text-slate-600 border-dashed border-slate-300'
+                : 'bg-slate-100 text-slate-700 border-slate-300';
               return (
                 <button
                   key={group.key}
                   type="button"
                   onClick={() => setSelectedExamGroup(group)}
                   className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 hover:shadow-xs transition-all cursor-pointer ${chipStyle}`}
-                  title={group.isBusyBlocking ? 'Nhấn để xem danh sách bệnh nhân & giờ gốc HIS' : 'Phiếu cuối tuần — không chặn giờ bận, nhấn để xem chi tiết'}
+                  title={group.hasAttendanceError ? 'LỖI: Bác sĩ khám trùng ngày/buổi nghỉ! Nhấn để xem chi tiết' : (group.isBusyBlocking ? 'Nhấn để xem danh sách bệnh nhân & giờ gốc HIS' : 'Phiếu cuối tuần — không chặn giờ bận, nhấn để xem chi tiết')}
                 >
+                  {group.hasAttendanceError && <AlertTriangle size={12} className="text-rose-600 shrink-0" />}
                   <span className="font-black">{short}</span>
                   <span className="font-mono">{group.isBusyBlocking ? `${group.startTime}–${group.endTime}` : group.startTime}</span>
                   <span className="opacity-80">{group.staffName}</span>
+                  {group.hasAttendanceError && (
+                    <span className="px-1 py-0.2 rounded bg-rose-600 text-white text-[9px] font-black uppercase">
+                      Nghỉ
+                    </span>
+                  )}
                   {group.items.length > 1 ? (
                     <span className="px-1.5 py-0.2 rounded-md bg-white/80 text-[10px] font-black border border-black/10">
                       {group.items.length} BN
@@ -2347,28 +2358,42 @@ export const Timeline: React.FC<TimelineProps> = ({
               </button>
             </div>
             <div className="p-4 overflow-y-auto space-y-2">
-              {selectedExamGroup.items.map(item => (
-                <div key={item.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50/60 text-xs space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-black text-slate-800">{item.patientName}</span>
-                    <span className="font-mono text-[11px] font-bold text-slate-600 bg-white px-2 py-0.5 rounded border border-slate-200">
-                      HIS: {item.sourceTime}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500 font-medium">
-                    {item.hisRecordId && <span>Số phiếu: <strong className="text-slate-700">{item.hisRecordId}</strong></span>}
-                    {item.sourceDate !== item.date && (
-                      <span>Ghi ngày: <strong className="text-slate-700">{item.sourceDate}</strong> → Hiển thị ngày: <strong className="text-slate-700">{item.date}</strong></span>
-                    )}
-                    <span>Thời lượng: <strong className="text-slate-700">{item.isBusyBlocking ? `${item.durationMinutes} phút (chặn trùng)` : 'Không chặn giờ'}</strong></span>
-                  </div>
-                  {item.note && (
-                    <div className="text-[11px] text-slate-600 bg-white rounded-lg p-2 border border-slate-200/80 whitespace-pre-wrap break-words">
-                      {item.note}
+              {selectedExamGroup.items.map(item => {
+                const attError = getDoctorExamAttendanceConflict(item, attendanceRecords, staff);
+                return (
+                  <div
+                    key={item.id}
+                    className={`p-3 rounded-xl border text-xs space-y-1 ${
+                      attError ? 'border-rose-300 bg-rose-50/70' : 'border-slate-200 bg-slate-50/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-black text-slate-800">{item.patientName}</span>
+                      <span className="font-mono text-[11px] font-bold text-slate-600 bg-white px-2 py-0.5 rounded border border-slate-200">
+                        HIS: {item.sourceTime}
+                      </span>
                     </div>
-                  )}
-                </div>
-              ))}
+                    {attError && (
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-rose-700 bg-rose-100/90 border border-rose-200 px-2 py-1 rounded-lg">
+                        <AlertTriangle size={12} className="shrink-0" />
+                        <span>Lỗi: {attError}</span>
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500 font-medium">
+                      {item.hisRecordId && <span>Số phiếu: <strong className="text-slate-700">{item.hisRecordId}</strong></span>}
+                      {item.sourceDate !== item.date && (
+                        <span>Ghi ngày: <strong className="text-slate-700">{item.sourceDate}</strong> → Hiển thị ngày: <strong className="text-slate-700">{item.date}</strong></span>
+                      )}
+                      <span>Thời lượng: <strong className="text-slate-700">{item.isBusyBlocking ? `${item.durationMinutes} phút (chặn trùng)` : 'Không chặn giờ'}</strong></span>
+                    </div>
+                    {item.note && (
+                      <div className="text-[11px] text-slate-600 bg-white rounded-lg p-2 border border-slate-200/80 whitespace-pre-wrap break-words">
+                        {item.note}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>

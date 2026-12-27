@@ -45,8 +45,11 @@ export const DEFAULT_DOCTOR_EXAM_DURATIONS: DoctorExamSyncDurations = {
   headReviewMinutes: 1,
 };
 
+export type DoctorExamSyncScope = 'TREATMENT' | 'DISCHARGE';
+
 export interface DoctorExamSyncIncomingBatch {
   exams: IncomingDoctorExamItem[];
+  syncScope?: DoctorExamSyncScope;
   fromDate?: string;
   toDate?: string;
   deptId?: string;
@@ -298,6 +301,7 @@ export const buildDoctorExamCandidates = async (params: {
   currentDept: Department | null;
   fromDate?: string;
   toDate?: string;
+  syncScope?: DoctorExamSyncScope;
   durations?: Partial<DoctorExamSyncDurations>;
 }): Promise<{
   candidates: Array<{ cand: ParsedCandidate; record: DoctorExamBlock }>;
@@ -305,6 +309,7 @@ export const buildDoctorExamCandidates = async (params: {
   total: number;
 }> => {
   const { rawExams, patients, staff, currentDept, fromDate, toDate } = params;
+  const syncScope: DoctorExamSyncScope = params.syncScope === 'DISCHARGE' ? 'DISCHARGE' : 'TREATMENT';
   const durations: DoctorExamSyncDurations = {
     admissionMinutes: params.durations?.admissionMinutes ?? DEFAULT_DOCTOR_EXAM_DURATIONS.admissionMinutes,
     dailyMinutes: params.durations?.dailyMinutes ?? DEFAULT_DOCTOR_EXAM_DURATIONS.dailyMinutes,
@@ -509,9 +514,11 @@ export const buildDoctorExamCandidates = async (params: {
     });
   }
 
-  // Track earliest non-weekend record per patient & per patient+date
+  // Track earliest non-weekend record per patient & per patient+date,
+  // and latest non-weekend record per patient+date (for discharge matching)
   const earliestByPatient = new Map<string, ParsedCandidate>();
   const earliestByPatientDate = new Map<string, ParsedCandidate>();
+  const latestByPatientDate = new Map<string, ParsedCandidate>();
   for (const p of parsed) {
     if (p.timeInfo.seconds === '01' || p.timeInfo.seconds === '02') continue;
     const prev = earliestByPatient.get(p.patient.id);
@@ -525,6 +532,10 @@ export const buildDoctorExamCandidates = async (params: {
     if (!prevDay || p.timeInfo.full < prevDay.timeInfo.full) {
       earliestByPatientDate.set(dayKey, p);
     }
+    const prevLatest = latestByPatientDate.get(dayKey);
+    if (!prevLatest || p.timeInfo.full > prevLatest.timeInfo.full) {
+      latestByPatientDate.set(dayKey, p);
+    }
   }
 
   const nowIso = new Date().toISOString();
@@ -537,6 +548,126 @@ export const buildDoctorExamCandidates = async (params: {
     const admIsoDate = extractIsoDateFromDateTime(patient?.admissionDate);
     const disIsoDate = extractIsoDateFromDateTime(patient?.dischargeDate);
 
+    const isWeekendSat = timeInfo.seconds === '01' || explicitKind === 'WEEKEND_SAT';
+    const isWeekendSun = timeInfo.seconds === '02' || explicitKind === 'WEEKEND_SUN';
+
+    const matchesDischargeTimeWindow = Boolean(
+      disIsoDate &&
+      sourceDate === disIsoDate &&
+      (() => {
+        const disTimeMatch = String(patient?.dischargeDate || '').match(/(\d{1,2}):(\d{2})/);
+        if (!disTimeMatch) return false;
+        const disMin = Number(disTimeMatch[1]) * 60 + Number(disTimeMatch[2]);
+        const curMin = timeStringToMinutes(timeInfo.hhmm);
+        return Math.abs(disMin - curMin) <= 20;
+      })()
+    );
+
+    const isDischargeCandidate = Boolean(
+      item?.isDischarge === true ||
+      explicitKind === 'DISCHARGE' ||
+      (item?.isDischarge !== false && note && isDischargeText(note)) ||
+      (item?.isDischarge !== false && matchesDischargeTimeWindow)
+    );
+
+    // Separate mode: DISCHARGE (tab Bệnh nhân kết thúc)
+    if (syncScope === 'DISCHARGE') {
+      if (isWeekendSat || isWeekendSun) {
+        skippedResults.push({
+          index: cand.index,
+          hisRecordId,
+          patientId: patient.id,
+          patientName: patient.name,
+          staffId: doctor.id,
+          staffName: doctor.name,
+          sourceDate,
+          sourceTime: timeInfo.full,
+          status: 'skipped',
+          reason: 'Phiếu cuối tuần (:01/:02) không thuộc chế độ Đồng bộ giờ kết thúc.',
+        });
+        continue;
+      }
+
+      const dayLatest = latestByPatientDate.get(`${patient.id}|${sourceDate}`);
+      const isLatestOnDischargeDate = Boolean(
+        item?.isDischarge !== false &&
+        disIsoDate &&
+        sourceDate === disIsoDate &&
+        dayLatest === cand
+      );
+
+      if (!isDischargeCandidate && !isLatestOnDischargeDate) {
+        skippedResults.push({
+          index: cand.index,
+          hisRecordId,
+          patientId: patient.id,
+          patientName: patient.name,
+          staffId: doctor.id,
+          staffName: doctor.name,
+          sourceDate,
+          sourceTime: timeInfo.full,
+          status: 'skipped',
+          reason: disIsoDate
+            ? 'Không phải phiếu khám ra viện/kết thúc (chỉ đồng bộ RV trong chế độ này).'
+            : 'Chưa xác định được phiếu ra viện (BN chưa có ngày ra viện và không có ghi chú/cờ RV).',
+        });
+        continue;
+      }
+
+      const examKind: DoctorExamKind = 'DISCHARGE';
+      const displayDate = sourceDate;
+      const isBusyBlocking = true;
+      const durationMinutes = durations.dischargeMinutes;
+      const startMin = timeStringToMinutes(timeInfo.hhmm);
+      const endTime = minutesToHHmmLocal(startMin + durationMinutes);
+
+      const hashSource = hisRecordId
+        ? `${patient.id}:${hisRecordId}`
+        : `${patient.id}:${sourceDate}:${timeInfo.full}:${doctor.id}`;
+      const recordId = await computeDoctorExamRecordId(hashSource);
+      if (dedupIds.has(recordId)) continue;
+      dedupIds.add(recordId);
+
+      const record: DoctorExamBlock = {
+        id: recordId,
+        hisRecordId,
+        patientId: patient.id,
+        patientName: patient.name,
+        deptId,
+        staffId: doctor.id,
+        staffName: doctor.name,
+        examKind,
+        date: displayDate,
+        sourceDate,
+        sourceTime: timeInfo.full,
+        startTime: timeInfo.hhmm,
+        endTime,
+        durationMinutes,
+        isBusyBlocking,
+        note,
+        updatedAt: nowIso,
+      };
+      candidates.push({ cand, record });
+      continue;
+    }
+
+    // Separate mode: TREATMENT (tab đang điều trị) — skip discharge rows so they are synced separately
+    if (isDischargeCandidate) {
+      skippedResults.push({
+        index: cand.index,
+        hisRecordId,
+        patientId: patient.id,
+        patientName: patient.name,
+        staffId: doctor.id,
+        staffName: doctor.name,
+        sourceDate,
+        sourceTime: timeInfo.full,
+        status: 'skipped',
+        reason: 'Phiếu ra viện (RV) — hãy chuyển sang mục "Đồng bộ giờ kết thúc" để đồng bộ riêng.',
+      });
+      continue;
+    }
+
     let examKind: DoctorExamKind = 'DAILY';
     let displayDate = sourceDate;
     let isBusyBlocking = true;
@@ -545,12 +676,12 @@ export const buildDoctorExamCandidates = async (params: {
     const dayEarliest = earliestByPatientDate.get(`${patient.id}|${sourceDate}`);
     const isLaterSameDay = Boolean(dayEarliest && dayEarliest !== cand && timeInfo.full > dayEarliest.timeInfo.full);
 
-    if (timeInfo.seconds === '01' || explicitKind === 'WEEKEND_SAT') {
+    if (isWeekendSat) {
       examKind = 'WEEKEND_SAT';
       displayDate = shiftIsoDateToWeekend(sourceDate, 6);
       isBusyBlocking = false;
       durationMinutes = durations.dailyMinutes;
-    } else if (timeInfo.seconds === '02' || explicitKind === 'WEEKEND_SUN') {
+    } else if (isWeekendSun) {
       examKind = 'WEEKEND_SUN';
       displayDate = shiftIsoDateToWeekend(sourceDate, 0);
       isBusyBlocking = false;
@@ -568,26 +699,6 @@ export const buildDoctorExamCandidates = async (params: {
       examKind = 'ADMISSION';
       isBusyBlocking = true;
       durationMinutes = durations.admissionMinutes;
-    } else if (
-      item?.isDischarge === true ||
-      explicitKind === 'DISCHARGE' ||
-      (item?.isDischarge !== false && note && isDischargeText(note)) ||
-      (
-        item?.isDischarge !== false &&
-        disIsoDate &&
-        sourceDate === disIsoDate &&
-        (() => {
-          const disTimeMatch = String(patient?.dischargeDate || '').match(/(\d{1,2}):(\d{2})/);
-          if (!disTimeMatch) return false;
-          const disMin = Number(disTimeMatch[1]) * 60 + Number(disTimeMatch[2]);
-          const curMin = timeStringToMinutes(timeInfo.hhmm);
-          return Math.abs(disMin - curMin) <= 20;
-        })()
-      )
-    ) {
-      examKind = 'DISCHARGE';
-      isBusyBlocking = true;
-      durationMinutes = durations.dischargeMinutes;
     } else if (
       item?.isHeadReview === true ||
       explicitKind === 'HEAD_REVIEW' ||
@@ -774,35 +885,52 @@ export const diffDoctorExamCandidates = (
 };
 
 export const DOCTOR_EXAM_EXTENSION_SNIPPET = `// content-medflow.js (chạy trên tab MedFlow)
+// Hỗ trợ đồng bộ tách biệt:
+//   syncScope === 'TREATMENT' -> Tab đang điều trị (VV, KB, TK, :01/:02)
+//   syncScope === 'DISCHARGE' -> Tab bệnh nhân kết thúc (RV)
 window.addEventListener('message', (event) => {
   if (event.source !== window || event.origin !== window.location.origin || !event.data) return;
   if (event.data.type !== 'MEDFLOW_REQUEST_DOCTOR_EXAMS_SYNC') return;
 
-  const { requestId, deptId, deptName, fromDate, toDate, fromDateDisplay, toDateDisplay } = event.data;
+  const {
+    requestId, syncScope = 'TREATMENT', deptId, deptName,
+    fromDate, toDate, fromDateDisplay, toDateDisplay
+  } = event.data;
 
+  const isDischarge = syncScope === 'DISCHARGE';
   window.postMessage({
     type: 'MEDFLOW_SYNC_DOCTOR_EXAMS_PROGRESS',
     requestId,
-    message: \`Đang đọc phiếu điều trị VNPT-HIS từ \${fromDateDisplay} đến \${toDateDisplay}...\`
+    syncScope,
+    message: isDischarge
+      ? \`Đang đọc giờ kết thúc (RV) từ tab Bệnh nhân kết thúc (\${fromDateDisplay} – \${toDateDisplay})...\`
+      : \`Đang đọc phiếu điều trị VNPT-HIS (\${fromDateDisplay} – \${toDateDisplay})...\`
   }, window.location.origin);
 
   chrome.runtime.sendMessage(
-    { action: 'SCRAPE_HIS_DOCTOR_EXAMS', requestId, deptId, deptName, fromDate, toDate, fromDateDisplay, toDateDisplay },
+    {
+      action: isDischarge ? 'SCRAPE_HIS_DISCHARGE_EXAMS' : 'SCRAPE_HIS_DOCTOR_EXAMS',
+      requestId, syncScope, deptId, deptName, fromDate, toDate, fromDateDisplay, toDateDisplay
+    },
     (res) => {
       if (chrome.runtime.lastError || !res?.ok) {
         window.postMessage({
           type: 'MEDFLOW_SYNC_DOCTOR_EXAMS_ERROR',
           requestId,
-          error: res?.error || 'Không lấy được phiếu điều trị từ VNPT-HIS.'
+          syncScope,
+          error: res?.error || (isDischarge
+            ? 'Không lấy được giờ kết thúc. Hãy chuyển sang tab Bệnh nhân kết thúc trên VNPT-HIS.'
+            : 'Không lấy được phiếu điều trị từ VNPT-HIS.')
         }, window.location.origin);
         return;
       }
 
-      // Mỗi phần tử trong res.exams gồm:
-      // { hisRecordId, patientName, patientCode?, yob?, doctorName, recordDateTime: 'DD/MM/YYYY HH:mm:ss', note? }
+      // Mỗi phần tử trong res.exams:
+      // { hisRecordId, patientName, patientCode?, yob?, doctorName, recordDateTime: 'DD/MM/YYYY HH:mm:ss', note?, isDischarge? }
       window.postMessage({
         type: 'MEDFLOW_SYNC_DOCTOR_EXAMS',
         requestId,
+        syncScope,
         deptId,
         deptName,
         fromDate,

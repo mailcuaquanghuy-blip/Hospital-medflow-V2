@@ -27,7 +27,7 @@ import { HisSyncModal } from './components/HisSyncModal';
 import { DoctorExamSyncModal } from './components/DoctorExamSyncModal';
 import { ExtensionApiModal } from './components/ExtensionApiModal';
 import { HisIncomingPatient, buildTimelineHisSyncPayload, buildTimelineDeviationsHisSyncPayload, validateHisSyncContext, formatPatientDateDdMmYyyy } from './utils/hisSyncUtils';
-import { DoctorExamSyncIncomingBatch, DoctorExamBridgeStatus } from './utils/doctorExamSyncUtils';
+import { DoctorExamSyncIncomingBatch, DoctorExamBridgeStatus, DoctorExamSyncScope } from './utils/doctorExamSyncUtils';
 import { BatchLoadOptions } from './components/BatchLoadModal';
 import { Button } from './components/Button';
 import { DateTimePicker } from './components/DateTimePicker';
@@ -250,6 +250,7 @@ const App: React.FC = () => {
   const [isDeptBackupModalOpen, setIsDeptBackupModalOpen] = useState(false);
   const [isHisSyncModalOpen, setIsHisSyncModalOpen] = useState(false);
   const [isDoctorExamSyncModalOpen, setIsDoctorExamSyncModalOpen] = useState(false);
+  const [doctorExamSyncScope, setDoctorExamSyncScope] = useState<DoctorExamSyncScope>('TREATMENT');
   const [doctorExamSyncIncomingBatch, setDoctorExamSyncIncomingBatch] = useState<DoctorExamSyncIncomingBatch | null>(null);
   const [doctorExamSyncBridgeStatus, setDoctorExamSyncBridgeStatus] = useState<DoctorExamBridgeStatus>({
     status: 'idle',
@@ -491,9 +492,14 @@ const App: React.FC = () => {
           extensionDetected: true,
           updatedAt: Date.now()
         });
-      } else if (msg.type === 'MEDFLOW_SYNC_DOCTOR_EXAMS') {
+      } else if (msg.type === 'MEDFLOW_SYNC_DOCTOR_EXAMS' || msg.type === 'MEDFLOW_SYNC_DISCHARGE_EXAMS') {
         const exams = Array.isArray(msg.exams) ? msg.exams : (Array.isArray(msg.data) ? msg.data : null);
         if (exams) {
+          const resolvedScope: DoctorExamSyncScope =
+            msg.type === 'MEDFLOW_SYNC_DISCHARGE_EXAMS' || msg.syncScope === 'DISCHARGE'
+              ? 'DISCHARGE'
+              : 'TREATMENT';
+          setDoctorExamSyncScope(resolvedScope);
           setDoctorExamSyncBridgeStatus({
             status: 'received',
             extensionDetected: true,
@@ -501,6 +507,7 @@ const App: React.FC = () => {
           });
           setDoctorExamSyncIncomingBatch({
             exams,
+            syncScope: resolvedScope,
             fromDate: typeof msg.fromDate === 'string' ? msg.fromDate : undefined,
             toDate: typeof msg.toDate === 'string' ? msg.toDate : undefined,
             deptId: typeof msg.deptId === 'string' ? msg.deptId : undefined,
@@ -513,6 +520,7 @@ const App: React.FC = () => {
             (event.source as Window | null)?.postMessage?.({
               type: 'MEDFLOW_SYNC_DOCTOR_EXAMS_ACK',
               requestId: msg.requestId,
+              syncScope: resolvedScope,
               receivedCount: exams.length
             }, window.location.origin);
           } catch (e) {}
@@ -535,6 +543,8 @@ const App: React.FC = () => {
       const detail = (event as CustomEvent).detail;
       const exams = Array.isArray(detail?.exams) ? detail.exams : null;
       if (!exams) return;
+      const resolvedScope: DoctorExamSyncScope = detail?.syncScope === 'DISCHARGE' ? 'DISCHARGE' : 'TREATMENT';
+      setDoctorExamSyncScope(resolvedScope);
       setDoctorExamSyncBridgeStatus({
         status: 'received',
         extensionDetected: true,
@@ -542,6 +552,7 @@ const App: React.FC = () => {
       });
       setDoctorExamSyncIncomingBatch({
         exams,
+        syncScope: resolvedScope,
         fromDate: typeof detail.fromDate === 'string' ? detail.fromDate : undefined,
         toDate: typeof detail.toDate === 'string' ? detail.toDate : undefined,
         deptId: typeof detail.deptId === 'string' ? detail.deptId : undefined,
@@ -3641,7 +3652,8 @@ const App: React.FC = () => {
             onUpdateStatus={handleUpdateStatus}
             onUpdatePatient={handleSavePatient}
             doctorExamBlocks={doctorExamBlocks}
-            onOpenDoctorExamSync={() => {
+            onOpenDoctorExamSync={(scope = 'TREATMENT') => {
+              setDoctorExamSyncScope(scope);
               setDoctorExamSyncIncomingBatch(null);
               setDoctorExamSyncBridgeStatus(prev => ({ ...prev, status: 'idle', message: undefined, updatedAt: Date.now() }));
               setIsDoctorExamSyncModalOpen(true);
@@ -3818,8 +3830,10 @@ const App: React.FC = () => {
           onClose={() => setIsDoctorExamSyncModalOpen(false)}
           patients={patients}
           staff={staff}
+          attendanceRecords={attendanceRecords}
           currentDept={currentDept}
           activeDate={activeDate}
+          initialScope={doctorExamSyncScope}
           incomingBatch={doctorExamSyncIncomingBatch}
           bridgeStatus={doctorExamSyncBridgeStatus}
           onRequestReset={() => {

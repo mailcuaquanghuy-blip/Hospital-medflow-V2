@@ -1,8 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
 import { Department, Staff, Appointment, Procedure, Patient, AttendanceRecord, AttendanceStatus, DoctorExamBlock, DoctorExamKind } from '../types';
-import { timeStringToMinutes, minutesToTimeString, formatDate, isStaffResignedOnDate } from '../utils/timeUtils';
-import { CalendarDays, Clock, Filter, X, Search, CheckCircle2, User, ChevronDown, ChevronUp, Layers, Stethoscope } from 'lucide-react';
+import { timeStringToMinutes, minutesToTimeString, formatDate, isStaffResignedOnDate, getDoctorExamAttendanceConflict } from '../utils/timeUtils';
+import { CalendarDays, Clock, Filter, X, Search, CheckCircle2, User, ChevronDown, ChevronUp, Layers, Stethoscope, AlertTriangle } from 'lucide-react';
 import { Button } from './Button';
 
 interface StaffTimelineModalProps {
@@ -179,6 +179,12 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
     );
 
     return baseStaff.filter(s => {
+      // Always keep doctor visible if they have a non-weekend exam block conflicting with their off/holiday status
+      const hasExamAttendanceErr = dayExamBlocks.some(
+        b => b.staffId === s.id && Boolean(getDoctorExamAttendanceConflict(b, attendanceRecords, staff))
+      );
+      if (hasExamAttendanceErr) return true;
+
       const att = (attendanceRecords || []).find(r => r.staffId === s.id && r.date === activeDate);
       if (isDeptHoliday) {
         return !!att && att.status === AttendanceStatus.DUTY;
@@ -189,7 +195,7 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
       }
       return true;
     });
-  }, [staff, currentDept.id, activeDate, attendanceRecords]);
+  }, [staff, currentDept.id, activeDate, attendanceRecords, dayExamBlocks]);
 
   // 2. Appointments on activeDate
   const relevantAppointments = useMemo(() => {
@@ -315,6 +321,10 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
         }
       });
 
+      const examAttendanceErrors = sortedExams
+        .map(ex => getDoctorExamAttendanceConflict(ex, attendanceRecords, staff))
+        .filter((msg): msg is string => Boolean(msg));
+
       return {
         ...s,
         totalMinutes,
@@ -323,11 +333,12 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
         appts: staffAppts,
         examBlocks: sortedExams,
         examPins: Array.from(examPinMap.values()),
+        examAttendanceErrors,
       };
     });
 
     return stats.sort((a, b) => b.totalMinutes - a.totalMinutes);
-  }, [relevantStaff, relevantAppointments, procedures, dayExamBlocks, showDoctorExams]);
+  }, [relevantStaff, relevantAppointments, procedures, dayExamBlocks, showDoctorExams, attendanceRecords, staff]);
 
   // Filtered by selected chips and search text
   const displayedStaffStats = useMemo(() => {
@@ -603,6 +614,15 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
                             <Clock size={10} strokeWidth={2.5} />
                             {timeString} / {standardHoursString}
                           </span>
+                          {showDoctorExams && staffMember.examAttendanceErrors && staffMember.examAttendanceErrors.length > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-700 border border-rose-300"
+                              title={staffMember.examAttendanceErrors.join('\n')}
+                            >
+                              <AlertTriangle size={10} strokeWidth={2.5} />
+                              Lỗi khám ngày nghỉ ({staffMember.examAttendanceErrors.length})
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -836,15 +856,22 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
                           <div className="flex flex-wrap gap-1.5">
                             {staffMember.examBlocks.map(ex => {
                               const meta = getExamBadgeMeta(ex.examKind);
+                              const attErr = getDoctorExamAttendanceConflict(ex, attendanceRecords, staff);
                               return (
                                 <span
                                   key={ex.id}
-                                  className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border flex items-center gap-1.5 ${meta.chipClass}`}
-                                  title={`${meta.label} · Giờ gốc HIS: ${ex.sourceTime} (${formatDate(ex.sourceDate)})${ex.hisRecordId ? ` · ${ex.hisRecordId}` : ''}${ex.note ? `\n${ex.note}` : ''}`}
+                                  className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border flex items-center gap-1.5 ${
+                                    attErr ? 'bg-rose-100 text-rose-800 border-rose-400 ring-1 ring-rose-300' : meta.chipClass
+                                  }`}
+                                  title={`${attErr ? `LỖI: ${attErr}\n` : ''}${meta.label} · Giờ gốc HIS: ${ex.sourceTime} (${formatDate(ex.sourceDate)})${ex.hisRecordId ? ` · ${ex.hisRecordId}` : ''}${ex.note ? `\n${ex.note}` : ''}`}
                                 >
+                                  {attErr && <AlertTriangle size={11} className="text-rose-600 shrink-0" />}
                                   <span className="font-black">{meta.short}</span>
                                   <span>{ex.isBusyBlocking ? `${ex.startTime}–${ex.endTime}` : ex.startTime}</span>
                                   <span className="opacity-70">· {ex.patientName}</span>
+                                  {attErr && (
+                                    <span className="px-1 rounded bg-rose-600 text-white text-[9px] font-black uppercase">Nghỉ</span>
+                                  )}
                                   {ex.sourceDate !== ex.date && (
                                     <span className="text-[10px] opacity-60">(ghi {formatDate(ex.sourceDate).slice(0, 5)})</span>
                                   )}
