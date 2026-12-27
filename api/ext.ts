@@ -3236,6 +3236,664 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
       }
     }
 
+    // -------------------------------------------------------------------------
+    // GET /api/ext/doctor-exams?date=YYYY-MM-DD
+    // Read-only list of synced doctor exam busy blocks & weekend markers
+    // -------------------------------------------------------------------------
+    if (method === 'GET' && routePath === '/doctor-exams') {
+      const auth = await authenticateExtensionApiKey(req);
+      if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+
+      const urlObj = new URL(req.url || '/', 'http://localhost');
+      const dateParam = (urlObj.searchParams.get('date') || '').trim();
+      const deptParam = (urlObj.searchParams.get('deptId') || '').trim();
+
+      if (dateParam && !isValidIsoDate(dateParam)) {
+        return sendJson(res, 400, { ok: false, error: 'Tham số date phải đúng định dạng YYYY-MM-DD.' });
+      }
+
+      try {
+        let allRows: any[] = [];
+        let from = 0;
+        const step = 1000;
+        while (true) {
+          let qb = supabase
+            .from('templates')
+            .select('id, data')
+            .like('id', 'sys_docexam_%');
+          if (dateParam) qb = qb.filter('data->>date', 'eq', dateParam);
+          const { data, error } = await qb.range(from, from + step - 1);
+          if (error) {
+            return sendJson(res, 500, { ok: false, error: 'Không thể tải dữ liệu giờ khám bác sĩ từ cơ sở dữ liệu.' });
+          }
+          if (!data || data.length === 0) break;
+          allRows = allRows.concat(data);
+          if (data.length < step) break;
+          from += step;
+        }
+
+        let exams = allRows
+          .filter(r => r?.data && typeof r.data === 'object')
+          .map(r => ({ ...r.data, id: r.id }));
+
+        if (auth.deptId) {
+          exams = exams.filter(e => e.deptId === auth.deptId);
+        } else if (deptParam) {
+          exams = exams.filter(e => e.deptId === deptParam);
+        }
+
+        exams.sort((a, b) => {
+          const dCmp = String(a.date || '').localeCompare(String(b.date || ''));
+          if (dCmp !== 0) return dCmp;
+          return String(a.sourceTime || a.startTime || '').localeCompare(String(b.sourceTime || b.startTime || ''));
+        });
+
+        return sendJson(res, 200, {
+          ok: true,
+          date: dateParam || null,
+          total: exams.length,
+          exams,
+        });
+      } catch {
+        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi tải giờ khám bác sĩ.' });
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // POST /api/ext/doctor-exams/sync
+    // Sync admission / daily / weekend (:01, :02) / discharge doctor exam blocks
+    // Stored separately under templates id prefix "sys_docexam_" (zero schema change)
+    // -------------------------------------------------------------------------
+    if (method === 'POST' && routePath === '/doctor-exams/sync') {
+      const auth = await authenticateExtensionApiKey(req);
+      if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
+      if (!auth.canWrite) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: 'API Key chỉ đọc không có quyền đồng bộ giờ khám bác sĩ. Vui lòng sử dụng API chỉnh sửa.',
+        });
+      }
+
+      let body: Record<string, any>;
+      try {
+        body = await readJsonBody(req);
+      } catch (err: any) {
+        if (err?.message === 'PAYLOAD_TOO_LARGE') {
+          return sendJson(res, 413, { ok: false, error: 'Dữ liệu gửi lên vượt quá kích thước cho phép.' });
+        }
+        return sendJson(res, 400, { ok: false, error: 'Dữ liệu JSON gửi lên không hợp lệ.' });
+      }
+
+      const rawExams = Array.isArray(body?.exams) ? body.exams : null;
+      if (!rawExams || rawExams.length === 0) {
+        return sendJson(res, 400, { ok: false, error: 'Thiếu danh sách giờ khám (exams) để đồng bộ.' });
+      }
+      if (rawExams.length > 500) {
+        return sendJson(res, 400, { ok: false, error: 'Mỗi lần đồng bộ giờ khám cho phép tối đa 500 phiếu.' });
+      }
+
+      const clampMinutes = (val: unknown, fallback: number): number => {
+        const n = typeof val === 'number' ? val : Number(val);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.max(1, Math.min(30, Math.round(n)));
+      };
+
+      const admissionMinutes = clampMinutes(body?.admissionMinutes, 3);
+      const dailyMinutes = clampMinutes(body?.dailyMinutes, 3);
+      const dischargeMinutes = clampMinutes(body?.dischargeMinutes, 2);
+      const headReviewMinutes = clampMinutes(body?.headReviewMinutes, 1);
+
+      const normalizeExamIsoDate = (raw: unknown): string => {
+        const s = typeof raw === 'string' ? raw.trim() : '';
+        if (!s) return '';
+        if (isValidIsoDate(s)) return s;
+        const dmy = s.match(/(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})/);
+        if (dmy) {
+          const iso = `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+          return isValidIsoDate(iso) ? iso : '';
+        }
+        const ymd = s.match(/(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})/);
+        if (ymd) {
+          const iso = `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+          return isValidIsoDate(iso) ? iso : '';
+        }
+        return '';
+      };
+
+      const normalizeExamTimeFull = (raw: unknown): { hhmm: string; full: string; seconds: string } | null => {
+        const s = typeof raw === 'string' ? raw.trim() : '';
+        if (!s) return null;
+        const m = s.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+        if (!m) return null;
+        const hh = m[1].padStart(2, '0');
+        const mm = m[2];
+        const ss = (m[3] || '00').padStart(2, '0');
+        const hhmm = `${hh}:${mm}`;
+        if (!isValidHHmm(hhmm)) return null;
+        return { hhmm, full: `${hh}:${mm}:${ss}`, seconds: ss };
+      };
+
+      const shiftIsoDateToWeekend = (isoDate: string, targetDayOfWeek: 0 | 6): string => {
+        const parts = isoDate.split('-').map(Number);
+        if (parts.length !== 3) return isoDate;
+        const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+        if (Number.isNaN(dt.getTime())) return isoDate;
+        const currentDow = dt.getUTCDay(); // 0 = Sun, 6 = Sat
+        const delta = targetDayOfWeek === 6
+          ? (6 - currentDow + 7) % 7
+          : (7 - currentDow) % 7;
+        dt.setUTCDate(dt.getUTCDate() + delta);
+        const y = dt.getUTCFullYear();
+        const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+        const d = String(dt.getUTCDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+      };
+
+      const minutesToHHmmLocal = (totalMin: number): string => {
+        const clamped = Math.max(0, Math.min(23 * 60 + 59, Math.round(totalMin)));
+        const h = Math.floor(clamped / 60);
+        const m = clamped % 60;
+        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+      };
+
+      const extractIsoDateFromDateTime = (raw: unknown): string => {
+        const s = typeof raw === 'string' ? raw.trim() : '';
+        if (!s) return '';
+        const ymdMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
+        if (ymdMatch && isValidIsoDate(ymdMatch[1])) return ymdMatch[1];
+        return normalizeExamIsoDate(s);
+      };
+
+      const rawDeptId = sanitizeSafeIdentifier(
+        body?.workingDeptId ?? body?.hisDeptId ?? body?.deptId ?? '',
+        64
+      );
+      const rawDeptName = typeof (body?.workingDeptName ?? body?.hisDeptName ?? body?.deptName) === 'string'
+        ? String(body?.workingDeptName ?? body?.hisDeptName ?? body?.deptName).trim()
+        : '';
+
+      let workingDept: DepartmentItem | undefined;
+      if (rawDeptId) {
+        workingDept = DEPARTMENTS.find(d => d.id === rawDeptId);
+      } else if (rawDeptName) {
+        const normTarget = normalizeViText(rawDeptName).replace(/^khoa\s+/, '').trim();
+        workingDept = DEPARTMENTS.find(d => {
+          const normD = normalizeViText(d.name).replace(/^khoa\s+/, '').trim();
+          return normD === normTarget || (normTarget && (normD.includes(normTarget) || normTarget.includes(normD)));
+        });
+      } else if (auth.deptId) {
+        workingDept = DEPARTMENTS.find(d => d.id === auth.deptId);
+      }
+
+      if (workingDept && auth.deptId && workingDept.id !== auth.deptId) {
+        const allowedName = DEPARTMENTS.find(d => d.id === auth.deptId)?.name || auth.deptId;
+        return sendJson(res, 403, {
+          ok: false,
+          error: `API này chỉ được phép đồng bộ giờ khám của ${allowedName}, không được phép thao tác trên ${workingDept.name}.`,
+        });
+      }
+
+      try {
+        const { patients, staff } = await getLookupData();
+        const patientById = new Map<string, any>(patients.map(p => [p.id, p]));
+        const staffById = new Map<string, any>(staff.map(s => [s.id, s]));
+
+        const matchPatient = (item: any): any | null => {
+          const pid = sanitizeSafeIdentifier(item?.patientId, 80);
+          if (pid && patientById.has(pid)) return patientById.get(pid);
+
+          const pCode = typeof item?.patientCode === 'string' ? item.patientCode.trim().toLowerCase() : '';
+          if (pCode) {
+            const byCode =
+              (workingDept
+                ? patients.find(p => String(p?.code || '').trim().toLowerCase() === pCode && p.admittedByDeptId === workingDept!.id)
+                : undefined) ||
+              patients.find(p => String(p?.code || '').trim().toLowerCase() === pCode);
+            if (byCode) return byCode;
+          }
+
+          const pNameNorm = normalizeViText(typeof item?.patientName === 'string' ? item.patientName : '');
+          if (pNameNorm) {
+            const yobDigits = String(item?.yob || '').replace(/\D/g, '').slice(0, 4);
+            const candidates = patients.filter(p => {
+              if (workingDept && p.admittedByDeptId !== workingDept!.id) return false;
+              if (normalizeViText(p.name) !== pNameNorm) return false;
+              if (yobDigits && p.dob) return String(p.dob).slice(0, 4) === yobDigits;
+              return true;
+            });
+            if (candidates.length === 1) return candidates[0];
+          }
+          return null;
+        };
+
+        const matchDoctor = (item: any, targetDeptId: string): any | null => {
+          const sid = sanitizeSafeIdentifier(item?.staffId, 80);
+          if (sid && staffById.has(sid)) return staffById.get(sid);
+
+          const rawDoctor = typeof (item?.doctorName ?? item?.createdBy ?? item?.staffName) === 'string'
+            ? String(item?.doctorName ?? item?.createdBy ?? item?.staffName).trim()
+            : '';
+          if (!rawDoctor) return null;
+          const normDoc = normalizeViText(rawDoctor)
+            .replace(/^(bs|bsc|bsci|bscki|bsckii|ths|ts|ds|ys|dd|ktv)\s+/i, '')
+            .trim();
+          if (!normDoc) return null;
+
+          const activeCandidates = staff.filter(s => !s.isResigned);
+          const exact = activeCandidates.filter(s => {
+            const sn = normalizeViText(s.name)
+              .replace(/^(bs|bsc|bsci|bscki|bsckii|ths|ts|ds|ys|dd|ktv)\s+/i, '')
+              .trim();
+            return sn === normDoc;
+          });
+          if (exact.length === 1) return exact[0];
+          if (exact.length > 1) {
+            return exact.find(s => s.deptId === targetDeptId) || exact[0];
+          }
+          return null;
+        };
+
+        const isDischargeText = (text: string): boolean => {
+          if (!text) return false;
+          const norm = normalizeViText(text);
+          return (
+            norm.includes('cho ra vien') ||
+            norm.includes('giai quyet cho benh nhan ra vien') ||
+            norm.includes('giai quyet ra vien') ||
+            norm.includes('cho benh nhan ra vien') ||
+            norm.includes('cho bn ra vien') ||
+            norm.includes('xu tri ra vien') ||
+            norm.includes('kham ra vien') ||
+            norm.includes('xuat vien')
+          );
+        };
+
+        // Pass 1: parse valid records so we can auto-detect each patient's earliest admission record
+        interface ParsedExamCandidate {
+          index: number;
+          item: any;
+          patient: any;
+          doctor: any;
+          deptId: string;
+          hisRecordId: string | null;
+          sourceDate: string;
+          timeInfo: { hhmm: string; full: string; seconds: string };
+          note: string | null;
+        }
+
+        const parsed: ParsedExamCandidate[] = [];
+        const results: any[] = [];
+        const summary = {
+          total: rawExams.length,
+          created: 0,
+          updated: 0,
+          unchanged: 0,
+          skipped: 0,
+          byKind: {
+            ADMISSION: 0,
+            DAILY: 0,
+            HEAD_REVIEW: 0,
+            DISCHARGE: 0,
+            WEEKEND_SAT: 0,
+            WEEKEND_SUN: 0,
+          } as Record<string, number>,
+        };
+
+        for (let i = 0; i < rawExams.length; i++) {
+          const item = rawExams[i] || {};
+          const rawRecId = sanitizeSafeIdentifier(item?.hisRecordId ?? item?.recordId ?? item?.soPhieu ?? '', 80);
+          const hisRecordId = rawRecId && rawRecId !== '' ? rawRecId : null;
+
+          const patient = matchPatient(item);
+          if (!patient) {
+            summary.skipped++;
+            results.push({
+              index: i,
+              hisRecordId,
+              status: 'skipped',
+              reason: 'Không tìm thấy bệnh nhân khớp trên MedFlow (hãy đồng bộ danh sách bệnh nhân trước).',
+            });
+            continue;
+          }
+
+          const targetDeptId: string = patient.admittedByDeptId || workingDept?.id || '';
+          if (!targetDeptId) {
+            summary.skipped++;
+            results.push({
+              index: i,
+              hisRecordId,
+              patientId: patient.id,
+              status: 'skipped',
+              reason: 'Không xác định được khoa của bệnh nhân.',
+            });
+            continue;
+          }
+
+          if (auth.deptId && targetDeptId !== auth.deptId) {
+            summary.skipped++;
+            results.push({
+              index: i,
+              hisRecordId,
+              patientId: patient.id,
+              status: 'skipped',
+              reason: 'Bệnh nhân không thuộc khoa được cấp quyền của khóa API này.',
+            });
+            continue;
+          }
+
+          const doctor = matchDoctor(item, targetDeptId);
+          if (!doctor) {
+            const rawDocLabel = String(item?.doctorName ?? item?.createdBy ?? item?.staffName ?? '').trim();
+            summary.skipped++;
+            results.push({
+              index: i,
+              hisRecordId,
+              patientId: patient.id,
+              patientName: patient.name,
+              status: 'skipped',
+              reason: rawDocLabel
+                ? `Chưa tìm thấy bác sĩ "${rawDocLabel}" trong danh sách nhân sự MedFlow.`
+                : 'Thiếu thông tin bác sĩ tạo phiếu điều trị.',
+            });
+            continue;
+          }
+
+          const combined = typeof (item?.recordDateTime ?? item?.dateTime) === 'string'
+            ? String(item?.recordDateTime ?? item?.dateTime).trim()
+            : '';
+          const sourceDate =
+            normalizeExamIsoDate(item?.sourceDate ?? item?.recordDate ?? item?.date) ||
+            normalizeExamIsoDate(combined);
+          const timeInfo =
+            normalizeExamTimeFull(item?.sourceTime ?? item?.recordTime ?? item?.time) ||
+            normalizeExamTimeFull(combined);
+
+          if (!sourceDate || !timeInfo) {
+            summary.skipped++;
+            results.push({
+              index: i,
+              hisRecordId,
+              patientId: patient.id,
+              patientName: patient.name,
+              status: 'skipped',
+              reason: 'Thiếu hoặc sai định dạng ngày/giờ khám (cần YYYY-MM-DD hoặc DD/MM/YYYY và HH:mm:ss).',
+            });
+            continue;
+          }
+
+          const rawNote = typeof (item?.note ?? item?.orderText ?? item?.yLenh) === 'string'
+            ? String(item?.note ?? item?.orderText ?? item?.yLenh).trim().slice(0, 500)
+            : '';
+
+          parsed.push({
+            index: i,
+            item,
+            patient,
+            doctor,
+            deptId: targetDeptId,
+            hisRecordId,
+            sourceDate,
+            timeInfo,
+            note: rawNote || null,
+          });
+        }
+
+        // Track earliest non-weekend record per patient matching admission date
+        // and earliest non-weekend record per patient+date to detect HEAD_REVIEW follow-ups
+        const earliestByPatient = new Map<string, ParsedExamCandidate>();
+        const earliestByPatientDate = new Map<string, ParsedExamCandidate>();
+        for (const p of parsed) {
+          if (p.timeInfo.seconds === '01' || p.timeInfo.seconds === '02') continue;
+          const prev = earliestByPatient.get(p.patient.id);
+          const key = `${p.sourceDate} ${p.timeInfo.full}`;
+          if (!prev || key < `${prev.sourceDate} ${prev.timeInfo.full}`) {
+            earliestByPatient.set(p.patient.id, p);
+          }
+
+          const dayKey = `${p.patient.id}|${p.sourceDate}`;
+          const prevDay = earliestByPatientDate.get(dayKey);
+          if (!prevDay || p.timeInfo.full < prevDay.timeInfo.full) {
+            earliestByPatientDate.set(dayKey, p);
+          }
+        }
+
+        const isBlankOrDotNote = (n: string | null): boolean => {
+          if (!n) return true;
+          const stripped = n.replace(/^\*?\s*y\s*l[eệ]nh\s*kh[aá]c\s*:?/i, '').trim();
+          return !stripped || /^[\.\-\s,;]+$/.test(stripped);
+        };
+
+        // Build normalized DoctorExamBlock records
+        const nowIso = new Date().toISOString();
+        const candidates: Array<{ cand: ParsedExamCandidate; record: Record<string, any> }> = [];
+        const dedupIds = new Set<string>();
+
+        for (const cand of parsed) {
+          const { item, patient, doctor, deptId, hisRecordId, sourceDate, timeInfo, note } = cand;
+          const explicitKind = typeof item?.examKind === 'string' ? item.examKind.trim().toUpperCase() : '';
+          const admIsoDate = extractIsoDateFromDateTime(patient?.admissionDate);
+          const disIsoDate = extractIsoDateFromDateTime(patient?.dischargeDate);
+
+          let examKind: 'ADMISSION' | 'DAILY' | 'HEAD_REVIEW' | 'DISCHARGE' | 'WEEKEND_SAT' | 'WEEKEND_SUN' = 'DAILY';
+          let displayDate = sourceDate;
+          let isBusyBlocking = true;
+          let durationMinutes = dailyMinutes;
+
+          const dayEarliest = earliestByPatientDate.get(`${patient.id}|${sourceDate}`);
+          const isLaterSameDay = Boolean(dayEarliest && dayEarliest !== cand && timeInfo.full > dayEarliest.timeInfo.full);
+
+          if (timeInfo.seconds === '01' || explicitKind === 'WEEKEND_SAT') {
+            examKind = 'WEEKEND_SAT';
+            displayDate = shiftIsoDateToWeekend(sourceDate, 6);
+            isBusyBlocking = false;
+            durationMinutes = dailyMinutes;
+          } else if (timeInfo.seconds === '02' || explicitKind === 'WEEKEND_SUN') {
+            examKind = 'WEEKEND_SUN';
+            displayDate = shiftIsoDateToWeekend(sourceDate, 0);
+            isBusyBlocking = false;
+            durationMinutes = dailyMinutes;
+          } else if (
+            item?.isAdmission === true ||
+            explicitKind === 'ADMISSION' ||
+            (
+              item?.isAdmission !== false &&
+              admIsoDate &&
+              sourceDate === admIsoDate &&
+              earliestByPatient.get(patient.id) === cand
+            )
+          ) {
+            examKind = 'ADMISSION';
+            isBusyBlocking = true;
+            durationMinutes = admissionMinutes;
+          } else if (
+            item?.isDischarge === true ||
+            explicitKind === 'DISCHARGE' ||
+            (item?.isDischarge !== false && note && isDischargeText(note)) ||
+            (
+              item?.isDischarge !== false &&
+              disIsoDate &&
+              sourceDate === disIsoDate &&
+              (() => {
+                const disTimeMatch = String(patient?.dischargeDate || '').match(/(\d{1,2}):(\d{2})/);
+                if (!disTimeMatch) return false;
+                const disMin = Number(disTimeMatch[1]) * 60 + Number(disTimeMatch[2]);
+                const curMin = timeStringToMinutes(timeInfo.hhmm);
+                return Math.abs(disMin - curMin) <= 20;
+              })()
+            )
+          ) {
+            examKind = 'DISCHARGE';
+            isBusyBlocking = true;
+            durationMinutes = dischargeMinutes;
+          } else if (
+            item?.isHeadReview === true ||
+            explicitKind === 'HEAD_REVIEW' ||
+            (
+              item?.isHeadReview !== false &&
+              isLaterSameDay &&
+              (
+                dayEarliest!.doctor.id !== doctor.id ||
+                isBlankOrDotNote(note)
+              )
+            )
+          ) {
+            examKind = 'HEAD_REVIEW';
+            isBusyBlocking = true;
+            durationMinutes = headReviewMinutes;
+          } else {
+            examKind = 'DAILY';
+            isBusyBlocking = true;
+            durationMinutes = dailyMinutes;
+          }
+
+          const startMin = timeStringToMinutes(timeInfo.hhmm);
+          const endTime = minutesToHHmmLocal(startMin + durationMinutes);
+
+          const hashSource = hisRecordId
+            ? `${patient.id}:${hisRecordId}`
+            : `${patient.id}:${sourceDate}:${timeInfo.full}:${doctor.id}`;
+          const recordId = `sys_docexam_${crypto.createHash('sha1').update(hashSource).digest('hex').slice(0, 16)}`;
+          if (dedupIds.has(recordId)) continue;
+          dedupIds.add(recordId);
+
+          const record: Record<string, any> = {
+            id: recordId,
+            hisRecordId,
+            patientId: patient.id,
+            patientName: patient.name,
+            deptId,
+            staffId: doctor.id,
+            staffName: doctor.name,
+            examKind,
+            date: displayDate,
+            sourceDate,
+            sourceTime: timeInfo.full,
+            startTime: timeInfo.hhmm,
+            endTime,
+            durationMinutes,
+            isBusyBlocking,
+            note,
+            updatedAt: nowIso,
+          };
+
+          candidates.push({ cand, record });
+        }
+
+        // Load existing rows by ID in chunks of 100
+        const existingMap = new Map<string, any>();
+        const allIds = candidates.map(c => c.record.id);
+        for (let i = 0; i < allIds.length; i += 100) {
+          const chunk = allIds.slice(i, i + 100);
+          const { data: existingRows, error: exErr } = await supabase
+            .from('templates')
+            .select('id, data')
+            .in('id', chunk);
+          if (exErr) {
+            return sendJson(res, 500, { ok: false, error: 'Không thể kiểm tra dữ liệu giờ khám hiện có trên cơ sở dữ liệu.' });
+          }
+          if (Array.isArray(existingRows)) {
+            existingRows.forEach(r => {
+              if (r?.id && r?.data && typeof r.data === 'object') {
+                existingMap.set(r.id, r.data);
+              }
+            });
+          }
+        }
+
+        const upserts: Array<{ id: string; data: any }> = [];
+        for (const { cand, record } of candidates) {
+          const existing = existingMap.get(record.id);
+          summary.byKind[record.examKind] = (summary.byKind[record.examKind] || 0) + 1;
+
+          if (!existing) {
+            upserts.push({ id: record.id, data: record });
+            summary.created++;
+            results.push({
+              index: cand.index,
+              id: record.id,
+              hisRecordId: record.hisRecordId,
+              status: 'created',
+              examKind: record.examKind,
+              isBusyBlocking: record.isBusyBlocking,
+              date: record.date,
+              sourceDate: record.sourceDate,
+              sourceTime: record.sourceTime,
+              startTime: record.startTime,
+              endTime: record.endTime,
+              staffName: record.staffName,
+              patientName: record.patientName,
+            });
+            continue;
+          }
+
+          const changed =
+            existing.staffId !== record.staffId ||
+            existing.examKind !== record.examKind ||
+            existing.date !== record.date ||
+            existing.sourceDate !== record.sourceDate ||
+            existing.sourceTime !== record.sourceTime ||
+            existing.startTime !== record.startTime ||
+            existing.endTime !== record.endTime ||
+            existing.durationMinutes !== record.durationMinutes ||
+            Boolean(existing.isBusyBlocking) !== Boolean(record.isBusyBlocking) ||
+            (existing.note || null) !== (record.note || null);
+
+          if (!changed) {
+            summary.unchanged++;
+            results.push({
+              index: cand.index,
+              id: record.id,
+              hisRecordId: record.hisRecordId,
+              status: 'unchanged',
+              examKind: record.examKind,
+              date: record.date,
+              startTime: record.startTime,
+              endTime: record.endTime,
+            });
+            continue;
+          }
+
+          upserts.push({ id: record.id, data: record });
+          summary.updated++;
+          results.push({
+            index: cand.index,
+            id: record.id,
+            hisRecordId: record.hisRecordId,
+            status: 'updated',
+            examKind: record.examKind,
+            isBusyBlocking: record.isBusyBlocking,
+            date: record.date,
+            sourceDate: record.sourceDate,
+            sourceTime: record.sourceTime,
+            startTime: record.startTime,
+            endTime: record.endTime,
+            staffName: record.staffName,
+            patientName: record.patientName,
+          });
+        }
+
+        // Batch upsert in chunks of 100
+        for (let i = 0; i < upserts.length; i += 100) {
+          const chunk = upserts.slice(i, i + 100);
+          const { error: upErr } = await supabase.from('templates').upsert(chunk);
+          if (upErr) {
+            return sendJson(res, 500, { ok: false, error: 'Lỗi ghi dữ liệu giờ khám bác sĩ vào cơ sở dữ liệu.' });
+          }
+        }
+
+        return sendJson(res, 200, {
+          ok: true,
+          serverTime: nowIso,
+          authScope: buildAuthScopePayload(auth),
+          durations: { admissionMinutes, dailyMinutes, dischargeMinutes, headReviewMinutes },
+          summary,
+          results,
+        });
+      } catch {
+        return sendJson(res, 500, { ok: false, error: 'Lỗi máy chủ khi đồng bộ giờ khám bác sĩ từ HIS.' });
+      }
+    }
+
     return sendJson(res, 404, { ok: false, error: 'Endpoint API Extension không tồn tại.' });
   } catch {
     return sendJson(res, 500, { ok: false, error: 'Lỗi xử lý nội bộ trên máy chủ API.' });

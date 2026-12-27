@@ -1,8 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { ResponsiveContainer, PieChart, Pie, Cell } from 'recharts';
-import { Department, Staff, Appointment, Procedure, Patient, AttendanceRecord, AttendanceStatus } from '../types';
+import { Department, Staff, Appointment, Procedure, Patient, AttendanceRecord, AttendanceStatus, DoctorExamBlock, DoctorExamKind } from '../types';
 import { timeStringToMinutes, minutesToTimeString, formatDate, isStaffResignedOnDate } from '../utils/timeUtils';
-import { CalendarDays, Clock, Filter, X, Search, CheckCircle2, User, ChevronDown, ChevronUp, Layers } from 'lucide-react';
+import { CalendarDays, Clock, Filter, X, Search, CheckCircle2, User, ChevronDown, ChevronUp, Layers, Stethoscope } from 'lucide-react';
 import { Button } from './Button';
 
 interface StaffTimelineModalProps {
@@ -15,7 +15,62 @@ interface StaffTimelineModalProps {
   procedures: Procedure[];
   attendanceRecords?: AttendanceRecord[];
   patients: Patient[];
+  doctorExamBlocks?: DoctorExamBlock[];
 }
+
+const getExamBadgeMeta = (kind: DoctorExamKind) => {
+  switch (kind) {
+    case 'ADMISSION':
+      return {
+        short: 'VV',
+        label: 'Khám vào viện (chặn trước, 3p)',
+        barClass: 'bg-indigo-600 border-indigo-700 text-white',
+        chipClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+        dotClass: 'bg-indigo-600',
+      };
+    case 'HEAD_REVIEW':
+      return {
+        short: 'TK',
+        label: 'BS trưởng khoa khám lại (1p)',
+        barClass: 'bg-violet-600 border-violet-700 text-white',
+        chipClass: 'bg-violet-50 text-violet-700 border-violet-200',
+        dotClass: 'bg-violet-600',
+      };
+    case 'DISCHARGE':
+      return {
+        short: 'RV',
+        label: 'Khám ra viện (2p)',
+        barClass: 'bg-amber-500 border-amber-600 text-white',
+        chipClass: 'bg-amber-50 text-amber-800 border-amber-200',
+        dotClass: 'bg-amber-500',
+      };
+    case 'WEEKEND_SAT':
+      return {
+        short: 'T7',
+        label: 'Phiếu T7 (không chặn giờ)',
+        barClass: 'bg-slate-200 border-dashed border-slate-500 text-slate-700',
+        chipClass: 'bg-slate-50 text-slate-700 border-dashed border-slate-300',
+        dotClass: 'bg-slate-400',
+      };
+    case 'WEEKEND_SUN':
+      return {
+        short: 'CN',
+        label: 'Phiếu CN (không chặn giờ)',
+        barClass: 'bg-slate-200 border-dashed border-slate-500 text-slate-700',
+        chipClass: 'bg-slate-50 text-slate-700 border-dashed border-slate-300',
+        dotClass: 'bg-slate-400',
+      };
+    case 'DAILY':
+    default:
+      return {
+        short: 'KB',
+        label: 'Khám hàng ngày',
+        barClass: 'bg-slate-700 border-slate-800 text-white',
+        chipClass: 'bg-slate-100 text-slate-700 border-slate-200',
+        dotClass: 'bg-slate-700',
+      };
+  }
+};
 
 const OVERTIME_COLOR = '#ef4444'; // red-500
 const REMAINING_COLOR = '#e2e8f0'; // slate-200
@@ -97,11 +152,17 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
   appointments,
   procedures,
   attendanceRecords = [],
-  patients
+  patients,
+  doctorExamBlocks = []
 }) => {
   const [selectedTimelineStaff, setSelectedTimelineStaff] = useState<string[]>([]);
   const [selectedStaffId, setSelectedStaffId] = useState<string | null>(null);
   const [searchStaffTerm, setSearchStaffTerm] = useState('');
+  const [showDoctorExams, setShowDoctorExams] = useState(true);
+
+  const dayExamBlocks = useMemo(() => {
+    return doctorExamBlocks.filter(b => b && b.date === activeDate);
+  }, [doctorExamBlocks, activeDate]);
 
   // 1. Relevant staff for this department on activeDate
   const relevantStaff = useMemo(() => {
@@ -190,6 +251,18 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
         procCounts[appt.procedureId] = (procCounts[appt.procedureId] || 0) + 1;
       });
 
+      const staffExamBlocks = dayExamBlocks.filter(b => b.staffId === s.id);
+      if (showDoctorExams) {
+        staffExamBlocks.forEach(b => {
+          if (!b.isBusyBlocking) return;
+          const bStart = timeStringToMinutes(b.startTime);
+          const bEnd = timeStringToMinutes(b.endTime);
+          if (bEnd > bStart) {
+            intervals.push({ start: bStart, end: bEnd });
+          }
+        });
+      }
+
       intervals.sort((a, b) => a.start - b.start);
       const mergedIntervals: { start: number; end: number }[] = [];
       if (intervals.length > 0) {
@@ -216,17 +289,45 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
         };
       }).sort((a, b) => b.count - a.count);
 
+      const sortedExams = [...staffExamBlocks].sort((a, b) =>
+        (a.sourceTime || a.startTime).localeCompare(b.sourceTime || b.startTime)
+      );
+
+      // Group exams sharing the same minute + kind + blocking flag for clean timeline pins
+      const examPinMap = new Map<string, { key: string; startMin: number; endMin: number; kind: DoctorExamKind; isBusyBlocking: boolean; items: DoctorExamBlock[] }>();
+      sortedExams.forEach(ex => {
+        const key = `${ex.startTime}|${ex.examKind}|${ex.isBusyBlocking ? '1' : '0'}`;
+        const existing = examPinMap.get(key);
+        const sMin = timeStringToMinutes(ex.startTime);
+        const eMin = timeStringToMinutes(ex.endTime);
+        if (existing) {
+          existing.endMin = Math.max(existing.endMin, eMin);
+          existing.items.push(ex);
+        } else {
+          examPinMap.set(key, {
+            key,
+            startMin: sMin,
+            endMin: Math.max(sMin + 1, eMin),
+            kind: ex.examKind,
+            isBusyBlocking: ex.isBusyBlocking,
+            items: [ex],
+          });
+        }
+      });
+
       return {
         ...s,
         totalMinutes,
         procedureDetails,
         busyIntervals: mergedIntervals,
-        appts: staffAppts
+        appts: staffAppts,
+        examBlocks: sortedExams,
+        examPins: Array.from(examPinMap.values()),
       };
     });
 
     return stats.sort((a, b) => b.totalMinutes - a.totalMinutes);
-  }, [relevantStaff, relevantAppointments, procedures]);
+  }, [relevantStaff, relevantAppointments, procedures, dayExamBlocks, showDoctorExams]);
 
   // Filtered by selected chips and search text
   const displayedStaffStats = useMemo(() => {
@@ -286,6 +387,19 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
                 <span className="w-3 h-3 rounded bg-[#34c38f] inline-block shadow-2xs"></span>
                 <span className="text-slate-600">Rảnh</span>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowDoctorExams(v => !v)}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-all cursor-pointer ${
+                  showDoctorExams
+                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                    : 'bg-slate-50 text-slate-400 border-slate-200'
+                }`}
+                title="Bật/tắt hiển thị giờ khám bác sĩ đồng bộ từ HIS (Vào viện, Hàng ngày, Ra viện, T7/CN)"
+              >
+                <Stethoscope size={12} />
+                <span>Giờ khám BS ({dayExamBlocks.length})</span>
+              </button>
             </div>
 
             {/* Close button */}
@@ -543,6 +657,38 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
                                   </div>
                                 </div>
                               ))}
+                              {showDoctorExams && staffMember.examPins
+                                .filter(pin => pin.startMin >= 450 && pin.startMin <= 690)
+                                .map(pin => {
+                                  const meta = getExamBadgeMeta(pin.kind);
+                                  const leftPct = Math.max(0, Math.min(98, ((pin.startMin - 450) / 240) * 100));
+                                  const widthPct = Math.max(1.2, Math.min(100 - leftPct, ((pin.endMin - pin.startMin) / 240) * 100));
+                                  return (
+                                    <div
+                                      key={pin.key}
+                                      className={`absolute -top-1.5 -bottom-1.5 rounded border shadow-2xs z-20 group/ex cursor-pointer ${meta.barClass}`}
+                                      style={{ left: `${leftPct}%`, width: `${widthPct}%`, minWidth: '6px' }}
+                                    >
+                                      <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2.5 hidden group-hover/ex:flex flex-col z-50 pointer-events-none whitespace-nowrap">
+                                        <div className="bg-[#111827] text-white px-3 py-2 rounded-xl shadow-2xl border border-slate-700 text-left max-w-xs">
+                                          <div className="text-[10px] font-black uppercase tracking-wider text-indigo-300 mb-0.5">
+                                            {meta.label} · {minutesToTimeString(pin.startMin)}–{minutesToTimeString(pin.endMin)}
+                                          </div>
+                                          <div className="text-[11px] font-semibold space-y-0.5 max-h-32 overflow-hidden">
+                                            {pin.items.slice(0, 6).map(it => (
+                                              <div key={it.id} className="truncate">
+                                                • {it.patientName} ({it.sourceTime}{it.sourceDate !== it.date ? `, ghi ${formatDate(it.sourceDate)}` : ''})
+                                              </div>
+                                            ))}
+                                            {pin.items.length > 6 && (
+                                              <div className="text-slate-400">... và {pin.items.length - 6} BN khác</div>
+                                            )}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
                             </div>
 
                             {/* Tick Ruler */}
@@ -605,6 +751,38 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
                                   </div>
                                 </div>
                               ))}
+                              {showDoctorExams && staffMember.examPins
+                                .filter(pin => pin.startMin >= 810 && pin.startMin <= 1050)
+                                .map(pin => {
+                                  const meta = getExamBadgeMeta(pin.kind);
+                                  const leftPct = Math.max(0, Math.min(98, ((pin.startMin - 810) / 240) * 100));
+                                  const widthPct = Math.max(1.2, Math.min(100 - leftPct, ((pin.endMin - pin.startMin) / 240) * 100));
+                                  return (
+                                    <div
+                                      key={pin.key}
+                                      className={`absolute -top-1.5 -bottom-1.5 rounded border shadow-2xs z-20 group/ex cursor-pointer ${meta.barClass}`}
+                                      style={{ left: `${leftPct}%`, width: `${widthPct}%`, minWidth: '6px' }}
+                                    >
+                                      <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2.5 hidden group-hover/ex:flex flex-col z-50 pointer-events-none whitespace-nowrap">
+                                        <div className="bg-[#111827] text-white px-3 py-2 rounded-xl shadow-2xl border border-slate-700 text-left max-w-xs">
+                                          <div className="text-[10px] font-black uppercase tracking-wider text-indigo-300 mb-0.5">
+                                            {meta.label} · {minutesToTimeString(pin.startMin)}–{minutesToTimeString(pin.endMin)}
+                                          </div>
+                                          <div className="text-[11px] font-semibold space-y-0.5 max-h-32 overflow-hidden">
+                                            {pin.items.slice(0, 6).map(it => (
+                                              <div key={it.id} className="truncate">
+                                                • {it.patientName} ({it.sourceTime}{it.sourceDate !== it.date ? `, ghi ${formatDate(it.sourceDate)}` : ''})
+                                              </div>
+                                            ))}
+                                            {pin.items.length > 6 && (
+                                              <div className="text-slate-400">... và {pin.items.length - 6} BN khác</div>
+                                            )}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
                             </div>
 
                             {/* Tick Ruler */}
@@ -647,6 +825,34 @@ export const StaffTimelineModal: React.FC<StaffTimelineModalProps> = ({
                         </div>
                       ) : (
                         <p className="text-xs text-slate-400 italic">Chưa có ca kỹ thuật nào được phân công trong ngày này.</p>
+                      )}
+
+                      {showDoctorExams && staffMember.examBlocks && staffMember.examBlocks.length > 0 && (
+                        <div className="mt-2 pt-2.5 border-t border-slate-100 space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                            <Stethoscope size={13} className="text-indigo-600" />
+                            <span>Giờ khám bác sĩ đồng bộ từ HIS ({staffMember.examBlocks.length} phiếu):</span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            {staffMember.examBlocks.map(ex => {
+                              const meta = getExamBadgeMeta(ex.examKind);
+                              return (
+                                <span
+                                  key={ex.id}
+                                  className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border flex items-center gap-1.5 ${meta.chipClass}`}
+                                  title={`${meta.label} · Giờ gốc HIS: ${ex.sourceTime} (${formatDate(ex.sourceDate)})${ex.hisRecordId ? ` · ${ex.hisRecordId}` : ''}${ex.note ? `\n${ex.note}` : ''}`}
+                                >
+                                  <span className="font-black">{meta.short}</span>
+                                  <span>{ex.isBusyBlocking ? `${ex.startTime}–${ex.endTime}` : ex.startTime}</span>
+                                  <span className="opacity-70">· {ex.patientName}</span>
+                                  {ex.sourceDate !== ex.date && (
+                                    <span className="text-[10px] opacity-60">(ghi {formatDate(ex.sourceDate).slice(0, 5)})</span>
+                                  )}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </div>
                       )}
                     </div>
                   )}

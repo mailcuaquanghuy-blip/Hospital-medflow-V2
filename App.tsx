@@ -1,12 +1,12 @@
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Staff, Patient, Procedure, Appointment, AppointmentStatus, Department, DepartmentType, TimelineViewMode, AttendanceRecord, AttendanceStatus, PatientStatus, PatientReferral, UserAccount, UserRole, AppointmentTemplate, MachineShift, Backup, ScheduleSnapshot } from './types';
+import { Staff, Patient, Procedure, Appointment, AppointmentStatus, Department, DepartmentType, TimelineViewMode, AttendanceRecord, AttendanceStatus, PatientStatus, PatientReferral, UserAccount, UserRole, AppointmentTemplate, MachineShift, Backup, ScheduleSnapshot, DoctorExamBlock } from './types';
 import { MOCK_STAFF, MOCK_PATIENTS, MOCK_PROCEDURES, DEPARTMENTS, DEFAULT_ADMIN, MOCK_TEMPLATES } from './constants';
 
-import { checkConflict, findAvailableStaffForSlot, calculateAge, timeStringToMinutes, minutesToTimeString, getRoleLabel, formatDate, getAbbreviation, getLocalDateString } from './utils/timeUtils';
+import { checkConflict, findAvailableStaffForSlot, calculateAge, timeStringToMinutes, minutesToTimeString, getRoleLabel, formatDate, getAbbreviation, getLocalDateString, setGlobalDoctorExamBlocks } from './utils/timeUtils';
 import { setSessionBaseline, saveDeletedSessionAppointment, removeDeletedSessionAppointment, clearDeletedSessionAppointments, clearAllSessionBaselines, getDeletedSessionAppointments, formatDateVi, getBaselineAppointments, calculateDeviations } from './utils/scheduleHistoryUtils';
 import { handleFirestoreError, OperationType, subscribeQuotaExceeded, isQuotaExceededState } from './utils/firestoreUtils';
-import { isSupabaseConfigured, fetchSupabaseTable, fetchSupabaseAppointmentsByDate, cacheActiveDateAppointments, resetSupabaseDatabase, fetchScheduleSnapshotsFromSupabase, fetchBackupsFromSupabase } from './utils/supabaseService';
+import { isSupabaseConfigured, fetchSupabaseTable, fetchSupabaseAppointmentsByDate, fetchSupabaseDoctorExamsByDate, cacheActiveDateAppointments, resetSupabaseDatabase, fetchScheduleSnapshotsFromSupabase, fetchBackupsFromSupabase } from './utils/supabaseService';
 import { supabase } from './supabaseClient';
 import { Timeline } from './components/Timeline';
 import { DailyReport } from './components/DailyReport';
@@ -24,8 +24,10 @@ import { AccountManager } from './components/AccountManager';
 import { BackupManager } from './components/BackupManager';
 import { DepartmentBackupModal } from './components/DepartmentBackupModal';
 import { HisSyncModal } from './components/HisSyncModal';
+import { DoctorExamSyncModal } from './components/DoctorExamSyncModal';
 import { ExtensionApiModal } from './components/ExtensionApiModal';
 import { HisIncomingPatient, buildTimelineHisSyncPayload, buildTimelineDeviationsHisSyncPayload, validateHisSyncContext, formatPatientDateDdMmYyyy } from './utils/hisSyncUtils';
+import { DoctorExamSyncIncomingBatch, DoctorExamBridgeStatus } from './utils/doctorExamSyncUtils';
 import { BatchLoadOptions } from './components/BatchLoadModal';
 import { Button } from './components/Button';
 import { DateTimePicker } from './components/DateTimePicker';
@@ -185,6 +187,11 @@ const App: React.FC = () => {
   const [scheduleSnapshots, setScheduleSnapshots] = useState<ScheduleSnapshot[]>(() =>
     readLocalCache<ScheduleSnapshot>(['medflow_schedule_snapshots', 'medflow_local_schedule_snapshots'])
   );
+  const [doctorExamBlocks, setDoctorExamBlocks] = useState<DoctorExamBlock[]>([]);
+
+  useEffect(() => {
+    setGlobalDoctorExamBlocks(doctorExamBlocks);
+  }, [doctorExamBlocks]);
 
   // Seed in-memory doc cache immediately from hydrated localStorage state
   useEffect(() => {
@@ -242,6 +249,12 @@ const App: React.FC = () => {
   const [editingStaff, setEditingStaff] = useState<Partial<Staff> | null>(null);
   const [isDeptBackupModalOpen, setIsDeptBackupModalOpen] = useState(false);
   const [isHisSyncModalOpen, setIsHisSyncModalOpen] = useState(false);
+  const [isDoctorExamSyncModalOpen, setIsDoctorExamSyncModalOpen] = useState(false);
+  const [doctorExamSyncIncomingBatch, setDoctorExamSyncIncomingBatch] = useState<DoctorExamSyncIncomingBatch | null>(null);
+  const [doctorExamSyncBridgeStatus, setDoctorExamSyncBridgeStatus] = useState<DoctorExamBridgeStatus>({
+    status: 'idle',
+    extensionDetected: false
+  });
   const [isExtensionApiModalOpen, setIsExtensionApiModalOpen] = useState(false);
   const [hisSyncIncomingBatch, setHisSyncIncomingBatch] = useState<{
     patients: HisIncomingPatient[];
@@ -464,6 +477,46 @@ const App: React.FC = () => {
         });
       } else if (msg.type === 'MEDFLOW_SYNC_PATIENTS') {
         processIncomingSync(msg, event.source as Window | null);
+      } else if (msg.type === 'MEDFLOW_SYNC_DOCTOR_EXAMS_PROGRESS') {
+        setDoctorExamSyncBridgeStatus({
+          status: 'progress',
+          message: msg.message || 'Đang đọc phiếu điều trị từ tab VNPT-HIS...',
+          extensionDetected: true,
+          updatedAt: Date.now()
+        });
+      } else if (msg.type === 'MEDFLOW_SYNC_DOCTOR_EXAMS_ERROR') {
+        setDoctorExamSyncBridgeStatus({
+          status: 'error',
+          message: msg.error || msg.message || 'Không lấy được phiếu điều trị từ VNPT-HIS.',
+          extensionDetected: true,
+          updatedAt: Date.now()
+        });
+      } else if (msg.type === 'MEDFLOW_SYNC_DOCTOR_EXAMS') {
+        const exams = Array.isArray(msg.exams) ? msg.exams : (Array.isArray(msg.data) ? msg.data : null);
+        if (exams) {
+          setDoctorExamSyncBridgeStatus({
+            status: 'received',
+            extensionDetected: true,
+            updatedAt: Date.now()
+          });
+          setDoctorExamSyncIncomingBatch({
+            exams,
+            fromDate: typeof msg.fromDate === 'string' ? msg.fromDate : undefined,
+            toDate: typeof msg.toDate === 'string' ? msg.toDate : undefined,
+            deptId: typeof msg.deptId === 'string' ? msg.deptId : undefined,
+            deptName: typeof msg.deptName === 'string' ? msg.deptName : undefined,
+            requestId: typeof msg.requestId === 'string' ? msg.requestId : undefined,
+            receivedAt: Date.now()
+          });
+          setIsDoctorExamSyncModalOpen(true);
+          try {
+            (event.source as Window | null)?.postMessage?.({
+              type: 'MEDFLOW_SYNC_DOCTOR_EXAMS_ACK',
+              requestId: msg.requestId,
+              receivedCount: exams.length
+            }, window.location.origin);
+          } catch (e) {}
+        }
       } else if (msg.type === 'MEDFLOW_REQUEST_TIMELINE_PROCEDURES') {
         setHisSyncBridgeStatus(prev => ({ ...prev, extensionDetected: true }));
         respondWithTimelineProcedures(msg, event.source as Window | null);
@@ -476,6 +529,27 @@ const App: React.FC = () => {
     const handleCustomSyncEvent = (event: Event) => {
       const detail = (event as CustomEvent).detail;
       processIncomingSync(detail);
+    };
+
+    const handleCustomDoctorExamSyncEvent = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      const exams = Array.isArray(detail?.exams) ? detail.exams : null;
+      if (!exams) return;
+      setDoctorExamSyncBridgeStatus({
+        status: 'received',
+        extensionDetected: true,
+        updatedAt: Date.now()
+      });
+      setDoctorExamSyncIncomingBatch({
+        exams,
+        fromDate: typeof detail.fromDate === 'string' ? detail.fromDate : undefined,
+        toDate: typeof detail.toDate === 'string' ? detail.toDate : undefined,
+        deptId: typeof detail.deptId === 'string' ? detail.deptId : undefined,
+        deptName: typeof detail.deptName === 'string' ? detail.deptName : undefined,
+        requestId: typeof detail.requestId === 'string' ? detail.requestId : undefined,
+        receivedAt: Date.now()
+      });
+      setIsDoctorExamSyncModalOpen(true);
     };
 
     const handleCustomTimelineReqEvent = (event: Event) => {
@@ -491,11 +565,13 @@ const App: React.FC = () => {
     (window as any).medflowSyncPatients = (payload: any) => processIncomingSync(payload);
     window.addEventListener('message', handleWindowMessage);
     window.addEventListener('medflow-sync-patients', handleCustomSyncEvent);
+    window.addEventListener('medflow-sync-doctor-exams', handleCustomDoctorExamSyncEvent);
     window.addEventListener('medflow-request-timeline-procedures', handleCustomTimelineReqEvent);
     window.addEventListener('medflow-request-timeline-deviations', handleCustomDeviationsReqEvent);
     return () => {
       window.removeEventListener('message', handleWindowMessage);
       window.removeEventListener('medflow-sync-patients', handleCustomSyncEvent);
+      window.removeEventListener('medflow-sync-doctor-exams', handleCustomDoctorExamSyncEvent);
       window.removeEventListener('medflow-request-timeline-procedures', handleCustomTimelineReqEvent);
       window.removeEventListener('medflow-request-timeline-deviations', handleCustomDeviationsReqEvent);
       delete (window as any).medflowSyncPatients;
@@ -878,6 +954,22 @@ const App: React.FC = () => {
     const otherDates = prev.filter(a => a.date !== dateStr);
     return [...otherDates, ...mergedForDate];
   };
+
+  // Fetch doctor exam busy blocks & weekend markers for the currently viewed date
+  useEffect(() => {
+    if (!currentUser || !activeDate) {
+      setDoctorExamBlocks([]);
+      return;
+    }
+    let cancelled = false;
+    fetchSupabaseDoctorExamsByDate<DoctorExamBlock>(activeDate).then(blocks => {
+      if (cancelled || blocks === null) return;
+      setDoctorExamBlocks(blocks);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDate, currentUser]);
 
   // If user switches to another date before full historical backfill finishes, fetch that date immediately (~200ms)
   useEffect(() => {
@@ -3188,7 +3280,7 @@ const App: React.FC = () => {
     }
   };
 
-  const isAnyModalOpen = isModalOpen || isPatientEditModalOpen || isStaffModalOpen || isDeptBackupModalOpen || isHisSyncModalOpen || isExtensionApiModalOpen || isVerificationModalOpen || !!referralModal;
+  const isAnyModalOpen = isModalOpen || isPatientEditModalOpen || isStaffModalOpen || isDeptBackupModalOpen || isHisSyncModalOpen || isDoctorExamSyncModalOpen || isExtensionApiModalOpen || isVerificationModalOpen || !!referralModal;
 
   return (
     <div className="h-screen bg-slate-50 flex flex-col font-sans overflow-hidden">
@@ -3548,6 +3640,12 @@ const App: React.FC = () => {
             onUpdateTemplates={setTemplates}
             onUpdateStatus={handleUpdateStatus}
             onUpdatePatient={handleSavePatient}
+            doctorExamBlocks={doctorExamBlocks}
+            onOpenDoctorExamSync={() => {
+              setDoctorExamSyncIncomingBatch(null);
+              setDoctorExamSyncBridgeStatus(prev => ({ ...prev, status: 'idle', message: undefined, updatedAt: Date.now() }));
+              setIsDoctorExamSyncModalOpen(true);
+            }}
           />
          )}
 
@@ -3573,6 +3671,7 @@ const App: React.FC = () => {
              scheduleSnapshots={scheduleSnapshots}
              onSaveScheduleSnapshot={handleSaveScheduleSnapshot}
              onUndoAppointmentChange={handleUndoAppointmentChange}
+             doctorExamBlocks={doctorExamBlocks}
            />
          )}
 
@@ -3709,6 +3808,33 @@ const App: React.FC = () => {
             try {
               window.postMessage({ type: 'MEDFLOW_SYNC_DONE', ...summary }, window.location.origin);
             } catch (e) {}
+          }}
+        />
+      )}
+
+      {isDoctorExamSyncModalOpen && (
+        <DoctorExamSyncModal
+          isOpen={isDoctorExamSyncModalOpen}
+          onClose={() => setIsDoctorExamSyncModalOpen(false)}
+          patients={patients}
+          staff={staff}
+          currentDept={currentDept}
+          activeDate={activeDate}
+          incomingBatch={doctorExamSyncIncomingBatch}
+          bridgeStatus={doctorExamSyncBridgeStatus}
+          onRequestReset={() => {
+            setDoctorExamSyncIncomingBatch(null);
+            setDoctorExamSyncBridgeStatus(prev => ({
+              ...prev,
+              status: 'requesting',
+              message: undefined,
+              updatedAt: Date.now()
+            }));
+          }}
+          onSyncCompleted={() => {
+            fetchSupabaseDoctorExamsByDate<DoctorExamBlock>(activeDate).then(blocks => {
+              if (blocks !== null) setDoctorExamBlocks(blocks);
+            });
           }}
         />
       )}

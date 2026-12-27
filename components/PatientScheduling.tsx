@@ -1,8 +1,8 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Patient, Appointment, Procedure, Staff, AppointmentStatus, PatientStatus, Department, DepartmentType, UserAccount, UserRole, AttendanceRecord, ConflictDetail, AppointmentTemplate, TemplateProcedure, AttendanceStatus, MachineShift, ScheduleSnapshot } from '../types';
+import { Patient, Appointment, Procedure, Staff, AppointmentStatus, PatientStatus, Department, DepartmentType, UserAccount, UserRole, AttendanceRecord, ConflictDetail, AppointmentTemplate, TemplateProcedure, AttendanceStatus, MachineShift, ScheduleSnapshot, DoctorExamBlock } from '../types';
 import { Button } from './Button';
-import { Search, Plus, Calendar, Clock, User, FileText, Bed, Zap, Monitor, GripVertical, AlertTriangle, Cpu, Info, Copy, Building2, Filter, CheckCircle2, Trash2, Lock, Save, FolderOpen, X, ChevronDown, RefreshCw, Check, Link, Link2, AlertCircle, RotateCcw, Shield, ZoomIn, ZoomOut, History, LogOut, BookmarkCheck, Loader2, StickyNote, Edit3, CalendarDays } from 'lucide-react';
+import { Search, Plus, Calendar, Clock, User, FileText, Bed, Zap, Monitor, GripVertical, AlertTriangle, Cpu, Info, Copy, Building2, Filter, CheckCircle2, Trash2, Lock, Save, FolderOpen, X, ChevronDown, RefreshCw, Check, Link, Link2, AlertCircle, RotateCcw, Shield, ZoomIn, ZoomOut, History, LogOut, BookmarkCheck, Loader2, StickyNote, Edit3, CalendarDays, Stethoscope } from 'lucide-react';
 
 import { calculateAge, timeStringToMinutes, minutesToPixels, minutesToTimeString, addMinutesToTime, isInsideOfficeHours, checkConflict, getRoleLabel, formatDate, getAbbreviation, getPatientDischargeTag } from '../utils/timeUtils';
 import { CopyRangeModal } from './CopyRangeModal';
@@ -71,6 +71,8 @@ interface PatientSchedulingProps {
   onUpdateTemplates?: React.Dispatch<React.SetStateAction<AppointmentTemplate[]>>;
   onUpdateStatus?: (patient: Patient, status: PatientStatus, dischargeDate?: string) => Promise<boolean>;
   onUpdatePatient?: (patient: Patient) => Promise<void> | void;
+  doctorExamBlocks?: DoctorExamBlock[];
+  onOpenDoctorExamSync?: () => void;
 }
 
 const PIXELS_PER_MINUTE = 5.0; 
@@ -108,7 +110,9 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
   onUpdateAppointments,
   onUpdateTemplates,
   onUpdateStatus,
-  onUpdatePatient
+  onUpdatePatient,
+  doctorExamBlocks = [],
+  onOpenDoctorExamSync
 }) => {
   const [activeTab, setActiveTab] = useState<'SCHEDULING' | 'TEMPLATES'>('SCHEDULING');
   const [pixelsPerMinute, setPixelsPerMinute] = useState(6.5);
@@ -557,14 +561,15 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
         a.id,
         a.assistant1Id,
         a.assistant2Id,
-        a
+        a,
+        doctorExamBlocks
       );
       if (res.conflictDetails.length > 0) {
         conflicts.set(a.id, res.conflictDetails);
       }
     });
     return conflicts;
-  }, [activeApptsToday, staff, procedures, attendanceRecords, patients]);
+  }, [activeApptsToday, staff, procedures, attendanceRecords, patients, doctorExamBlocks]);
 
   const procedureDeptById = useMemo(() => {
     const map = new Map<string, string>();
@@ -1823,8 +1828,22 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
           )}
         </div>
 
-        {/* Nút Timeline nhân sự và Nhóm nút biến động/lịch sử ở góc phải */}
+        {/* Nút Đồng bộ giờ khám BS, Timeline nhân sự và Nhóm nút biến động/lịch sử ở góc phải */}
         <div className="flex items-center gap-2 ml-auto">
+          {/* Nút Đồng bộ giờ khám BS (chỉ hiển thị ở khoa lâm sàng) */}
+          {!isSupportDept && onOpenDoctorExamSync && (
+            <button
+              type="button"
+              onClick={onOpenDoctorExamSync}
+              disabled={!canEditCurrentDept}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 hover:border-emerald-300 rounded-2xl text-xs font-bold transition-all shadow-2xs cursor-pointer active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+              title={!canEditCurrentDept ? "Tài khoản không có quyền đồng bộ giờ khám ở khoa này" : "Đồng bộ giờ khám bác sĩ từ VNPT-HIS theo khoảng ngày"}
+            >
+              <Stethoscope size={15} className="text-emerald-600" />
+              <span>Đồng bộ giờ khám BS</span>
+            </button>
+          )}
+
           {/* Nút Timeline nhân sự */}
           <button
             type="button"
@@ -2678,6 +2697,71 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                             <span className="font-mono text-[11px] font-extrabold">{sa.startTime}</span>
                             <span className="max-w-[180px] truncate">{pr?.name || 'Thủ thuật'}</span>
                           </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+                {selectedPatient && (() => {
+                  const patientExamsToday = (doctorExamBlocks || [])
+                    .filter(b => b && b.patientId === selectedPatient.id && b.date === currentDate)
+                    .sort((a, b) => (a.sourceTime || a.startTime).localeCompare(b.sourceTime || b.startTime));
+                  if (patientExamsToday.length === 0) return null;
+                  return (
+                    <div className="px-4 py-1.5 bg-indigo-50/40 border-b border-indigo-100/90 flex items-center gap-2 overflow-x-auto shrink-0">
+                      <span className="text-[11px] font-black uppercase tracking-wider text-indigo-700 whitespace-nowrap shrink-0">
+                        Giờ khám BS ({patientExamsToday.length}):
+                      </span>
+                      {patientExamsToday.map(ex => {
+                        const short =
+                          ex.examKind === 'ADMISSION'
+                            ? 'VV'
+                            : ex.examKind === 'HEAD_REVIEW'
+                            ? 'TK'
+                            : ex.examKind === 'DISCHARGE'
+                            ? 'RV'
+                            : ex.examKind === 'WEEKEND_SAT'
+                            ? 'T7'
+                            : ex.examKind === 'WEEKEND_SUN'
+                            ? 'CN'
+                            : 'KB';
+                        const label =
+                          ex.examKind === 'ADMISSION'
+                            ? 'Khám vào viện (chặn trước — phải thực hiện đầu tiên)'
+                            : ex.examKind === 'HEAD_REVIEW'
+                            ? 'BS trưởng khoa khám lại'
+                            : ex.examKind === 'DISCHARGE'
+                            ? 'Khám ra viện'
+                            : ex.examKind === 'WEEKEND_SAT'
+                            ? 'Phiếu T7 (không chặn giờ bận)'
+                            : ex.examKind === 'WEEKEND_SUN'
+                            ? 'Phiếu CN (không chặn giờ bận)'
+                            : 'Khám hàng ngày (chặn trước — phải thực hiện đầu tiên)';
+                        const chipCls =
+                          ex.examKind === 'ADMISSION'
+                            ? 'bg-indigo-100/80 text-indigo-800 border-indigo-300'
+                            : ex.examKind === 'HEAD_REVIEW'
+                            ? 'bg-violet-100/80 text-violet-800 border-violet-300'
+                            : ex.examKind === 'DISCHARGE'
+                            ? 'bg-amber-100/80 text-amber-900 border-amber-300'
+                            : !ex.isBusyBlocking
+                            ? 'bg-white text-slate-600 border-dashed border-slate-300'
+                            : 'bg-slate-100 text-slate-700 border-slate-300';
+                        return (
+                          <div
+                            key={ex.id}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-bold border whitespace-nowrap shrink-0 ${chipCls}`}
+                            title={`${label}\nBS: ${ex.staffName}\nGiờ gốc HIS: ${ex.sourceTime} (${formatDate(ex.sourceDate)})${ex.hisRecordId ? `\nSố phiếu: ${ex.hisRecordId}` : ''}${ex.isBusyBlocking ? `\nChặn giờ BS: ${ex.startTime}–${ex.endTime} (${ex.durationMinutes}p)` : '\nChỉ biểu thị — không chặn giờ'}${ex.note ? `\nGhi chú: ${ex.note}` : ''}`}
+                          >
+                            <span className="font-black text-[10px]">{short}</span>
+                            <span className="font-mono font-extrabold">
+                              {ex.isBusyBlocking ? `${ex.startTime}–${ex.endTime}` : ex.startTime}
+                            </span>
+                            <span className="opacity-85">{ex.staffName}</span>
+                            {ex.sourceDate !== ex.date && (
+                              <span className="text-[10px] opacity-65">(ghi {formatDate(ex.sourceDate).slice(0, 5)})</span>
+                            )}
+                          </div>
                         );
                       })}
                     </div>
@@ -3624,6 +3708,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
         procedures={procedures}
         attendanceRecords={attendanceRecords}
         patients={patients}
+        doctorExamBlocks={doctorExamBlocks}
       />
 
       {/* Patient Note Modal */}

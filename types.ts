@@ -248,6 +248,35 @@ export interface Backup {
   createdBy: string; // User ID
 }
 
+export type DoctorExamKind =
+  | 'ADMISSION'
+  | 'DAILY'
+  | 'HEAD_REVIEW'
+  | 'DISCHARGE'
+  | 'WEEKEND_SAT'
+  | 'WEEKEND_SUN';
+
+export interface DoctorExamBlock {
+  id: string;
+  hisRecordId?: string | null;
+  patientId: string;
+  patientName: string;
+  deptId: string;
+  staffId: string;
+  staffName: string;
+  examKind: DoctorExamKind;
+  date: string; // YYYY-MM-DD (ngày hiển thị/áp dụng trên timeline; :01 -> T7, :02 -> CN)
+  sourceDate: string; // YYYY-MM-DD (ngày gốc ghi trên phiếu HIS)
+  sourceTime: string; // HH:mm:ss (giờ gốc đầy đủ trên HIS)
+  startTime: string; // HH:mm
+  endTime: string; // HH:mm
+  durationMinutes: number;
+  isBusyBlocking: boolean; // false với WEEKEND_SAT / WEEKEND_SUN
+  note?: string | null;
+  updatedAt?: string;
+}
+
+
 export interface ScheduleSnapshot {
   id: string; // format: `${deptId}_${date}`
   deptId: string;

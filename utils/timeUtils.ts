@@ -1,6 +1,32 @@
 
-import { Appointment, AppointmentStatus, AttendanceRecord, AttendanceStatus, Staff, Procedure, Patient, ConflictDetail, DepartmentType } from '../types';
+import { Appointment, AppointmentStatus, AttendanceRecord, AttendanceStatus, Staff, Procedure, Patient, ConflictDetail, DepartmentType, DoctorExamBlock, DoctorExamKind } from '../types';
 import { BUSINESS_HOURS, OFFICE_SHIFTS, DEPARTMENTS } from '../constants';
+
+let globalDoctorExamBlocks: DoctorExamBlock[] = [];
+
+export const setGlobalDoctorExamBlocks = (blocks: DoctorExamBlock[]) => {
+  globalDoctorExamBlocks = Array.isArray(blocks) ? blocks : [];
+};
+
+export const getGlobalDoctorExamBlocks = (): DoctorExamBlock[] => globalDoctorExamBlocks;
+
+export const getDoctorExamKindLabel = (kind: DoctorExamKind): string => {
+  switch (kind) {
+    case 'ADMISSION':
+      return 'khám vào viện';
+    case 'HEAD_REVIEW':
+      return 'BS trưởng khoa khám lại';
+    case 'DISCHARGE':
+      return 'khám ra viện';
+    case 'WEEKEND_SAT':
+      return 'phiếu T7';
+    case 'WEEKEND_SUN':
+      return 'phiếu CN';
+    case 'DAILY':
+    default:
+      return 'khám hàng ngày';
+  }
+};
 
 const timeStringToMinutesCache = new Map<string, number>();
 const minutesToTimeStringCache = new Map<number, string>();
@@ -358,7 +384,8 @@ export const checkConflict = (
   excludeAppointmentId?: string,
   assistant1Id?: string | null,
   assistant2Id?: string | null,
-  newApptData?: Partial<Appointment>
+  newApptData?: Partial<Appointment>,
+  doctorExamBlocks?: DoctorExamBlock[]
 ): { 
   hasConflict: boolean; 
   reason: string | null; 
@@ -923,6 +950,113 @@ export const checkConflict = (
     } else {
       if (effectiveAsst1Id) checkPersonConflictWithOtherAppt(effectiveAsst1Id, 'Phụ 1');
       if (effectiveAsst2Id) checkPersonConflictWithOtherAppt(effectiveAsst2Id, 'Phụ 2');
+    }
+  }
+
+  // Check doctor exam busy blocks (separate from patient appointments; weekend markers never block)
+  const effectiveExamBlocks = doctorExamBlocks !== undefined ? doctorExamBlocks : globalDoctorExamBlocks;
+  if (effectiveExamBlocks.length > 0) {
+    const blockingExamBlocks = effectiveExamBlocks.filter(
+      b => b && b.isBusyBlocking && b.date === newDate
+    );
+    if (blockingExamBlocks.length > 0) {
+      // 1) Prerequisite rule: ADMISSION & DAILY exams act like isPreRequisite ("chặn trước — phải thực hiện đầu tiên")
+      // for non-independent procedures of the SAME patient in the SAME department.
+      if (patientId && patientId !== 'temp_p' && !currentProc?.isIndependent) {
+        const procDeptIdForExam = currentProc?.deptId || newApptData?.deptId || '';
+        const prereqBlocks = blockingExamBlocks.filter(
+          b =>
+            b.patientId === patientId &&
+            (b.examKind === 'ADMISSION' || b.examKind === 'DAILY') &&
+            (!procDeptIdForExam || b.deptId === procDeptIdForExam)
+        );
+        for (const block of prereqBlocks) {
+          const bStart = timeStringToMinutes(block.startTime);
+          const bEnd = timeStringToMinutes(block.endTime);
+          if (bEnd <= bStart) continue;
+          if (startMin <= bEnd) {
+            const kindLabel = getDoctorExamKindLabel(block.examKind);
+            conflictDetails.push({
+              message: `Khoa có lịch chặn trước (${kindLabel} ${block.startTime}-${block.endTime}), thủ thuật phải thực hiện sau.`,
+              level: 1,
+            });
+            conflictUntilMin = Math.max(conflictUntilMin || 0, bEnd + 1);
+          }
+        }
+      }
+
+      // 2) Doctor busy conflict check (ADMISSION 3p, DAILY 3p, DISCHARGE 2p, HEAD_REVIEW 1p)
+      const effectiveStaffId = (staffId && staffId !== 'temp') ? staffId : (newApptData?.staffId && newApptData.staffId !== 'temp' ? newApptData.staffId : '');
+      const effectiveAsst1Id = assistant1Id !== undefined ? (assistant1Id || undefined) : (newApptData?.assistant1Id || undefined);
+      const allowSameExam = newApptData?.allowSameAssistant !== undefined
+        ? newApptData.allowSameAssistant
+        : (currentProc?.durationOptions?.find(o => o.id === newApptData?.selectedDurationOptionId)?.allowSameAssistant ?? currentProc?.allowSameAssistant ?? false);
+      const effectiveAsst2Id = assistant2Id !== undefined
+        ? (assistant2Id || undefined)
+        : (allowSameExam && effectiveAsst1Id ? effectiveAsst1Id : (newApptData?.assistant2Id || undefined));
+
+      const currentExamCheckAppt: Partial<Appointment> = {
+        ...newApptData,
+        startTime: newStart,
+        endTime: newEnd,
+        staffId: effectiveStaffId,
+        assistant1Id: effectiveAsst1Id,
+        assistant2Id: effectiveAsst2Id,
+      };
+      const isFromSept5 = newDate >= '2026-09-05';
+
+      const checkPersonAgainstExamBlocks = (personId: string, label: string) => {
+        if (!personId || personId === 'temp') return;
+        const personBlocks = blockingExamBlocks.filter(b => b.staffId === personId);
+        if (personBlocks.length === 0) return;
+        const currentIntervals = getStaffBusyIntervalsInAppointment(currentProc, personId, startMin, currentExamCheckAppt);
+        if (currentIntervals.length === 0) return;
+
+        for (const block of personBlocks) {
+          const bStart = timeStringToMinutes(block.startTime);
+          const bEnd = timeStringToMinutes(block.endTime);
+          if (bEnd <= bStart) continue;
+          for (const cInt of currentIntervals) {
+            const isOverlap = isFromSept5
+              ? Math.max(cInt.start, bStart) <= Math.min(cInt.end, bEnd)
+              : Math.max(cInt.start, bStart) < Math.min(cInt.end, bEnd);
+            if (isOverlap) {
+              const kindLabel = getDoctorExamKindLabel(block.examKind);
+              conflictDetails.push({
+                message: `${label} bận ${kindLabel} — BN "${block.patientName || 'khác'}" (${block.startTime}-${block.endTime})`,
+                level: 1,
+              });
+              const offset = Math.max(0, cInt.start - startMin);
+              const resolvedMin = (isFromSept5 ? bEnd + 1 : bEnd) - offset;
+              if (resolvedMin > startMin) {
+                conflictUntilMin = Math.max(conflictUntilMin || 0, resolvedMin);
+              }
+              break;
+            }
+          }
+        }
+      };
+
+      const checkedExamStaff = new Set<string>();
+      if (effectiveStaffId && effectiveStaffId !== 'temp') {
+        checkedExamStaff.add(effectiveStaffId);
+        checkPersonAgainstExamBlocks(effectiveStaffId, 'NS chính');
+      }
+      if (effectiveAsst1Id && effectiveAsst2Id && effectiveAsst1Id === effectiveAsst2Id) {
+        if (!checkedExamStaff.has(effectiveAsst1Id)) {
+          checkedExamStaff.add(effectiveAsst1Id);
+          checkPersonAgainstExamBlocks(effectiveAsst1Id, 'Phụ 1 & 2');
+        }
+      } else {
+        if (effectiveAsst1Id && !checkedExamStaff.has(effectiveAsst1Id)) {
+          checkedExamStaff.add(effectiveAsst1Id);
+          checkPersonAgainstExamBlocks(effectiveAsst1Id, 'Phụ 1');
+        }
+        if (effectiveAsst2Id && !checkedExamStaff.has(effectiveAsst2Id)) {
+          checkedExamStaff.add(effectiveAsst2Id);
+          checkPersonAgainstExamBlocks(effectiveAsst2Id, 'Phụ 2');
+        }
+      }
     }
   }
 

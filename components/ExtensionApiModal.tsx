@@ -204,7 +204,7 @@ export const ExtensionApiModal: React.FC<ExtensionApiModalProps> = ({
   } | null>(null);
 
   const [activeDocTab, setActiveDocTab] = useState<'tester' | 'endpoints' | 'extension'>('tester');
-  const [copiedSnippet, setCopiedSnippet] = useState<'manifest' | 'background' | 'curl_read' | 'curl_write' | 'curl_orders_sync' | null>(null);
+  const [copiedSnippet, setCopiedSnippet] = useState<'manifest' | 'background' | 'curl_read' | 'curl_write' | 'curl_orders_sync' | 'curl_doctor_exams_sync' | null>(null);
 
   const isAdmin = currentUser?.role === UserRole.ADMIN;
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-medflow-url';
@@ -514,7 +514,7 @@ export const ExtensionApiModal: React.FC<ExtensionApiModalProps> = ({
     } catch {}
   };
 
-  const copySnippet = async (text: string, tag: 'manifest' | 'background' | 'curl_read' | 'curl_write' | 'curl_orders_sync') => {
+  const copySnippet = async (text: string, tag: 'manifest' | 'background' | 'curl_read' | 'curl_write' | 'curl_orders_sync' | 'curl_doctor_exams_sync') => {
     await copyRawText(text, () => {
       setCopiedSnippet(tag);
       setTimeout(() => setCopiedSnippet(null), 2000);
@@ -655,6 +655,31 @@ const syncAllHisOrders = ({
       updateExistingTime,
       orders
     }
+  });
+
+// 8. Đồng bộ giờ khám bác sĩ (vào viện 3p, hàng ngày 3p, ra viện 2p, trưởng khoa khám lại 1p, :01/:02 không chặn giờ)
+const syncDoctorExams = ({
+  workingDeptId,
+  workingDeptName,
+  exams,
+  admissionMinutes = 3,
+  dailyMinutes = 3,
+  dischargeMinutes = 2,
+  headReviewMinutes = 1,
+  apiKey = null
+}) =>
+  callMedflowApi("/doctor-exams/sync", {
+    method: "POST",
+    apiKey,
+    body: {
+      workingDeptId,
+      workingDeptName,
+      admissionMinutes,
+      dailyMinutes,
+      dischargeMinutes,
+      headReviewMinutes,
+      exams
+    }
   });`,
     [apiBaseUrl]
   );
@@ -696,6 +721,61 @@ const syncAllHisOrders = ({
     ]
   }'`,
     [apiBaseUrl, activeDate, currentDeptId]
+  );
+
+  const curlDoctorExamsSyncSnippet = useMemo(
+    () =>
+      `curl -X POST "${apiBaseUrl}/doctor-exams/sync" \\
+  -H "X-API-Key: <API_CHINH_SUA_KHOA_HOAC_ADMIN>" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "workingDeptId": "${currentDeptId || 'dept_lao'}",
+    "admissionMinutes": 3,
+    "dailyMinutes": 3,
+    "dischargeMinutes": 2,
+    "headReviewMinutes": 1,
+    "exams": [
+      {
+        "hisRecordId": "BV001141694",
+        "patientCode": "BA26011292",
+        "patientName": "NGUYỄN THỊ VÂN",
+        "recordDateTime": "16/12/2026 09:55:00",
+        "doctorName": "Nguyễn Tùng Lâm",
+        "isAdmission": true
+      },
+      {
+        "hisRecordId": "BV001141709",
+        "patientCode": "BA26011292",
+        "patientName": "NGUYỄN THỊ VÂN",
+        "recordDateTime": "17/12/2026 08:19:00",
+        "doctorName": "Nguyễn Tùng Lâm"
+      },
+      {
+        "hisRecordId": "BV001145145",
+        "patientCode": "BA26011292",
+        "patientName": "NGUYỄN THỊ VÂN",
+        "recordDateTime": "17/12/2026 17:16:00",
+        "doctorName": "Vũ Thị Hương Lan",
+        "isHeadReview": true
+      },
+      {
+        "hisRecordId": "BV001147639",
+        "patientCode": "BA26011292",
+        "patientName": "NGUYỄN THỊ VÂN",
+        "recordDateTime": "18/12/2026 08:19:01",
+        "doctorName": "Nguyễn Tùng Lâm"
+      },
+      {
+        "hisRecordId": "BV001155603",
+        "patientCode": "BA26011292",
+        "patientName": "NGUYỄN THỊ VÂN",
+        "recordDateTime": "25/12/2026 13:38:00",
+        "doctorName": "Vũ Thị Hương Lan",
+        "note": "Bệnh nhân ổn định, giải quyết cho bệnh nhân ra viện"
+      }
+    ]
+  }'`,
+    [apiBaseUrl, currentDeptId]
   );
 
   const renderWriteKeyCard = (item: WriteKeyItem, isMasterAdmin = false) => {
@@ -1437,6 +1517,21 @@ const syncAllHisOrders = ({
                             Chống trùng theo <span className="font-mono">hisOrderId</span> hoặc bệnh nhân + thủ thuật + ngày.
                           </p>
                         </div>
+                        <div className="p-3.5 border border-indigo-300 bg-indigo-50/50 rounded-2xl space-y-1 sm:col-span-2">
+                          <div className="font-mono font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
+                            <span className="inline-block px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px]">POST</span>
+                            <span>/api/ext/doctor-exams/sync</span>
+                            <span className="text-[10px] font-sans font-bold text-indigo-800 bg-indigo-100 px-2 py-0.5 rounded-lg">
+                              Giờ khám bác sĩ (tách riêng)
+                            </span>
+                          </div>
+                          <p className="text-slate-600">
+                            Nhận <span className="font-mono">{'{ workingDeptId, admissionMinutes, dailyMinutes, dischargeMinutes, headReviewMinutes, exams[] }'}</span> (tối đa 500 phiếu/lần).
+                            Lưu tách biệt khỏi thủ thuật BN (không ảnh hưởng dữ liệu cũ): <strong>Vào viện 3 phút</strong> &amp; <strong>Hàng ngày 3 phút</strong> (chặn trước — thủ thuật cùng khoa phải làm sau giờ khám này trên BN đó), <strong>BS trưởng khoa khám lại 1 phút</strong> (<span className="font-mono">isHeadReview</span> hoặc tự nhận diện phiếu phát sinh khác BS / ghi chú trống), <strong>Ra viện 2 phút</strong>;
+                            phiếu có đuôi giây <span className="font-mono">:01</span> (T7) / <span className="font-mono">:02</span> (CN) chuyển sang hiển thị cuối tuần và <strong>không chặn giờ bận</strong>.
+                            Hỗ trợ đọc lại qua <span className="font-mono">GET /api/ext/doctor-exams?date=YYYY-MM-DD</span>.
+                          </p>
+                        </div>
                         <div className="p-3.5 border border-sky-200 bg-sky-50/40 rounded-2xl space-y-1">
                           <div className="font-mono font-bold text-slate-900">
                             <span className="inline-block px-1.5 py-0.5 rounded bg-sky-600 text-white mr-1.5 text-[10px]">POST</span>
@@ -1548,6 +1643,23 @@ const syncAllHisOrders = ({
                       </div>
                       <pre className="p-3 bg-slate-900 text-slate-100 font-mono text-[11px] overflow-x-auto">
                         {curlOrdersSyncSnippet}
+                      </pre>
+                    </div>
+
+                    <div className="border border-indigo-200 rounded-2xl overflow-hidden">
+                      <div className="px-4 py-2 bg-indigo-50 border-b border-indigo-200 flex items-center justify-between">
+                        <span className="font-bold text-indigo-900">Ví dụ cURL đồng bộ giờ khám bác sĩ (/doctor-exams/sync)</span>
+                        <button
+                          type="button"
+                          onClick={() => void copySnippet(curlDoctorExamsSyncSnippet, 'curl_doctor_exams_sync')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-white border border-indigo-200 rounded-lg text-[11px] font-bold cursor-pointer"
+                        >
+                          {copiedSnippet === 'curl_doctor_exams_sync' ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                          <span>{copiedSnippet === 'curl_doctor_exams_sync' ? 'Đã copy' : 'Copy'}</span>
+                        </button>
+                      </div>
+                      <pre className="p-3 bg-slate-900 text-slate-100 font-mono text-[11px] overflow-x-auto">
+                        {curlDoctorExamsSyncSnippet}
                       </pre>
                     </div>
                   </div>

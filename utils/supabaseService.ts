@@ -71,6 +71,75 @@ export async function fetchSupabaseAppointmentsByDate<T>(dateStr: string): Promi
   }
 }
 
+export async function fetchSupabaseDoctorExamsByDate<T>(dateStr: string): Promise<T[] | null> {
+  if (!dateStr) return null;
+  try {
+    let all: any[] = [];
+    let from = 0;
+    const step = 1000;
+    while (true) {
+      const res = await supabase
+        .from('templates')
+        .select('id, data')
+        .like('id', 'sys_docexam_%')
+        .filter('data->>date', 'eq', dateStr)
+        .range(from, from + step - 1);
+
+      if (res.error) {
+        console.warn(`[Supabase fetch] Date query error on doctor exams (${dateStr}):`, res.error.message);
+        return null;
+      }
+      if (!res.data || res.data.length === 0) break;
+      all = all.concat(res.data);
+      if (res.data.length < step) break;
+      from += step;
+    }
+
+    return all.map(row => {
+      if (row.data && typeof row.data === 'object') {
+        return { ...row.data, id: row.id };
+      }
+      return row;
+    }) as T[];
+  } catch (err: any) {
+    console.warn(`[Supabase fetch] Date query exception on doctor exams (${dateStr}):`, err?.message || err);
+    return null;
+  }
+}
+
+export async function fetchSupabaseDoctorExamsByIds<T>(ids: string[]): Promise<Map<string, T> | null> {
+  const result = new Map<string, T>();
+  const validIds = (ids || []).filter(id => typeof id === 'string' && id.startsWith('sys_docexam_'));
+  if (validIds.length === 0) return result;
+  try {
+    const CHUNK_SIZE = 100;
+    for (let i = 0; i < validIds.length; i += CHUNK_SIZE) {
+      const chunk = validIds.slice(i, i + CHUNK_SIZE);
+      const { data, error } = await supabase
+        .from('templates')
+        .select('id, data')
+        .in('id', chunk);
+
+      if (error) {
+        console.warn('[Supabase fetch] ID query error on doctor exams:', error.message);
+        return null;
+      }
+      if (Array.isArray(data)) {
+        data.forEach(row => {
+          if (row?.id && row?.data && typeof row.data === 'object') {
+            result.set(row.id, { ...row.data, id: row.id } as T);
+          }
+        });
+      }
+    }
+    return result;
+  } catch (err: any) {
+    console.warn('[Supabase fetch] ID query exception on doctor exams:', err?.message || err);
+    return null;
+  }
+}
+
+
 export async function fetchSupabaseTable<T>(tableName: string): Promise<T[] | null> {
   try {
     const step = 1000;

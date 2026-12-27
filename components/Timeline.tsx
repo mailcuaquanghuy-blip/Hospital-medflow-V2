@@ -1,9 +1,9 @@
 
 import React, { useMemo, useState, useRef, useEffect } from 'react';
-import { Staff, Appointment, AppointmentStatus, Procedure, Patient, TimelineViewMode, Department, DepartmentType, UserAccount, UserRole, ScheduleSnapshot, AttendanceRecord, ConflictDetail } from '../types';
+import { Staff, Appointment, AppointmentStatus, Procedure, Patient, TimelineViewMode, Department, DepartmentType, UserAccount, UserRole, ScheduleSnapshot, AttendanceRecord, ConflictDetail, DoctorExamBlock, DoctorExamKind } from '../types';
 import { BUSINESS_HOURS, DEPARTMENTS } from '../constants';
-import { timeStringToMinutes, minutesToPixels, calculateAge, isInsideOfficeHours, getRoleLabel, minutesToTimeString, checkConflict, getLocalDateString, getPatientDischargeTag } from '../utils/timeUtils';
-import { Zap, User, UserCog, Monitor, Filter, FilterX, Calendar, Bed, Clock, Search, Check, ChevronDown, ChevronUp, Printer, Building2, AlertTriangle, Info, Plus, RefreshCw, FileText, Link2, ArrowUpDown, History, CheckCircle2, BookmarkCheck, Loader2, X } from 'lucide-react';
+import { timeStringToMinutes, minutesToPixels, calculateAge, isInsideOfficeHours, getRoleLabel, minutesToTimeString, checkConflict, getLocalDateString, getPatientDischargeTag, getDoctorExamKindLabel } from '../utils/timeUtils';
+import { Zap, User, UserCog, Monitor, Filter, FilterX, Calendar, Bed, Clock, Search, Check, ChevronDown, ChevronUp, Printer, Building2, AlertTriangle, Info, Plus, RefreshCw, FileText, Link2, ArrowUpDown, History, CheckCircle2, BookmarkCheck, Loader2, X, Stethoscope } from 'lucide-react';
 import { downloadCSV, copyTableToClipboard } from '../utils/csvUtils';
 import { getBaselineAppointments, getAllBaselineAppointments, setSessionBaseline, calculateDeviations, DeviationItem, formatDateVi } from '../utils/scheduleHistoryUtils';
 import { ScheduleHistoryModal } from './ScheduleHistoryModal';
@@ -199,6 +199,7 @@ interface TimelineProps {
   scheduleSnapshots?: ScheduleSnapshot[];
   onSaveScheduleSnapshot?: (deptId: string, date: string) => void;
   onUndoAppointmentChange?: (apptId: string, type: 'NEW' | 'MODIFIED' | 'DELETED', originalAppt?: Appointment) => void;
+  doctorExamBlocks?: DoctorExamBlock[];
 }
 
 export const Timeline: React.FC<TimelineProps> = ({
@@ -221,6 +222,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   scheduleSnapshots = [],
   onSaveScheduleSnapshot,
   onUndoAppointmentChange,
+  doctorExamBlocks = [],
 }) => {
   const pixelsPerMinute = 1.8;
   const startHour = 0;       
@@ -229,6 +231,29 @@ export const Timeline: React.FC<TimelineProps> = ({
   const timelineWidth = minutesToPixels(totalMinutes, pixelsPerMinute);
 
   const [openFilterId, setOpenFilterId] = useState<string | null>(null);
+  const [showDoctorExams, setShowDoctorExams] = useState<boolean>(() => {
+    try {
+      const saved = sessionStorage.getItem('medflow_tl_show_doctor_exams');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [selectedExamGroup, setSelectedExamGroup] = useState<{
+    key: string;
+    staffName: string;
+    examKind: DoctorExamKind;
+    startTime: string;
+    endTime: string;
+    isBusyBlocking: boolean;
+    items: DoctorExamBlock[];
+  } | null>(null);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('medflow_tl_show_doctor_exams', String(showDoctorExams));
+    } catch {}
+  }, [showDoctorExams]);
 
   const deptKey = currentDept?.id || 'default';
 
@@ -622,14 +647,64 @@ export const Timeline: React.FC<TimelineProps> = ({
         a.id,
         a.assistant1Id,
         a.assistant2Id,
-        a
+        a,
+        doctorExamBlocks
       );
       if (res.conflictDetails.length > 0) {
         conflicts.set(a.id, res.conflictDetails);
       }
     });
     return conflicts;
-  }, [dayAppts, staff, procedures, attendanceRecords, patients]);
+  }, [dayAppts, staff, procedures, attendanceRecords, patients, doctorExamBlocks]);
+
+  const dayDoctorExams = useMemo(() => {
+    return (doctorExamBlocks || []).filter(b => {
+      if (!b || b.date !== date) return false;
+      if (currentDept && currentDept.type === DepartmentType.CLINICAL) {
+        return b.deptId === currentDept.id;
+      }
+      return true;
+    });
+  }, [doctorExamBlocks, date, currentDept]);
+
+  const groupedDoctorExams = useMemo(() => {
+    const map = new Map<string, {
+      key: string;
+      staffId: string;
+      staffName: string;
+      examKind: DoctorExamKind;
+      startTime: string;
+      endTime: string;
+      isBusyBlocking: boolean;
+      items: DoctorExamBlock[];
+    }>();
+
+    dayDoctorExams.forEach(b => {
+      const key = `${b.staffId}|${b.startTime}|${b.examKind}`;
+      const existing = map.get(key);
+      if (existing) {
+        if (b.endTime > existing.endTime) existing.endTime = b.endTime;
+        existing.items.push(b);
+      } else {
+        map.set(key, {
+          key,
+          staffId: b.staffId,
+          staffName: b.staffName,
+          examKind: b.examKind,
+          startTime: b.startTime,
+          endTime: b.endTime,
+          isBusyBlocking: b.isBusyBlocking,
+          items: [b],
+        });
+      }
+    });
+
+    return Array.from(map.values()).sort((a, b) => {
+      const tCmp = a.startTime.localeCompare(b.startTime);
+      if (tCmp !== 0) return tCmp;
+      return a.staffName.localeCompare(b.staffName, 'vi');
+    });
+  }, [dayDoctorExams]);
 
   const filteredAppointments = useMemo(() => {
     // Only process appointments for the current active date that belong to currentDept or related specialties
@@ -1275,6 +1350,26 @@ export const Timeline: React.FC<TimelineProps> = ({
                 <AlertTriangle size={16} />
               </button>
             )}
+
+            {/* Toggle Giờ khám bác sĩ (HIS) */}
+            {dayDoctorExams.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowDoctorExams(v => !v)}
+                className={`flex items-center gap-1.5 h-9 px-3 rounded-xl border text-xs font-extrabold transition-all shadow-2xs cursor-pointer shrink-0 ${
+                  showDoctorExams
+                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
+                    : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-50'
+                }`}
+                title="Bật/tắt thanh giờ khám bác sĩ đồng bộ từ HIS"
+              >
+                <Stethoscope size={14} />
+                <span className="hidden sm:inline">Giờ khám BS</span>
+                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${showDoctorExams ? 'bg-indigo-600 text-white' : 'bg-slate-200 text-slate-600'}`}>
+                  {dayDoctorExams.length}
+                </span>
+              </button>
+            )}
           </div>
 
           {/* Nhóm 3 nút gộp thành 1 cụm chuyển sang bên phải: Lọc biến động, Lịch sử chỉnh sửa, Lưu phiên bản */}
@@ -1347,6 +1442,59 @@ export const Timeline: React.FC<TimelineProps> = ({
             </div>
           )}
         </div>
+
+        {showDoctorExams && groupedDoctorExams.length > 0 && (
+          <div className="px-4 py-2 bg-indigo-50/40 border-b border-indigo-100 flex items-center gap-2 flex-wrap shrink-0">
+            <span className="text-[11px] font-black uppercase tracking-wider text-indigo-700 flex items-center gap-1.5 shrink-0">
+              <Stethoscope size={13} />
+              Giờ khám BS (HIS):
+            </span>
+            {groupedDoctorExams.map(group => {
+              const short =
+                group.examKind === 'ADMISSION'
+                  ? 'VV'
+                  : group.examKind === 'HEAD_REVIEW'
+                  ? 'TK'
+                  : group.examKind === 'DISCHARGE'
+                  ? 'RV'
+                  : group.examKind === 'WEEKEND_SAT'
+                  ? 'T7'
+                  : group.examKind === 'WEEKEND_SUN'
+                  ? 'CN'
+                  : 'KB';
+              const chipStyle =
+                group.examKind === 'ADMISSION'
+                  ? 'bg-indigo-100/80 text-indigo-800 border-indigo-300'
+                  : group.examKind === 'HEAD_REVIEW'
+                  ? 'bg-violet-100/80 text-violet-800 border-violet-300'
+                  : group.examKind === 'DISCHARGE'
+                  ? 'bg-amber-100/80 text-amber-900 border-amber-300'
+                  : !group.isBusyBlocking
+                  ? 'bg-white text-slate-600 border-dashed border-slate-300'
+                  : 'bg-slate-100 text-slate-700 border-slate-300';
+              return (
+                <button
+                  key={group.key}
+                  type="button"
+                  onClick={() => setSelectedExamGroup(group)}
+                  className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 hover:shadow-xs transition-all cursor-pointer ${chipStyle}`}
+                  title={group.isBusyBlocking ? 'Nhấn để xem danh sách bệnh nhân & giờ gốc HIS' : 'Phiếu cuối tuần — không chặn giờ bận, nhấn để xem chi tiết'}
+                >
+                  <span className="font-black">{short}</span>
+                  <span className="font-mono">{group.isBusyBlocking ? `${group.startTime}–${group.endTime}` : group.startTime}</span>
+                  <span className="opacity-80">{group.staffName}</span>
+                  {group.items.length > 1 ? (
+                    <span className="px-1.5 py-0.2 rounded-md bg-white/80 text-[10px] font-black border border-black/10">
+                      {group.items.length} BN
+                    </span>
+                  ) : (
+                    <span className="opacity-70 truncate max-w-[140px]">· {group.items[0].patientName}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="flex-1 overflow-auto scrollbar-thin scrollbar-thumb-slate-300 relative">
           {(() => {
@@ -2166,6 +2314,65 @@ export const Timeline: React.FC<TimelineProps> = ({
           ))}
         </div>
       </div>
+
+      {selectedExamGroup && (
+        <div
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-[260] flex items-center justify-center p-4"
+          onClick={() => setSelectedExamGroup(null)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-lg max-h-[80vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between bg-slate-50/70">
+              <div>
+                <h4 className="font-black text-sm text-slate-800 flex items-center gap-2">
+                  <Stethoscope size={15} className="text-indigo-600" />
+                  <span>{getDoctorExamKindLabel(selectedExamGroup.examKind).toUpperCase()}</span>
+                  <span className="font-mono text-indigo-700">
+                    {selectedExamGroup.isBusyBlocking ? `${selectedExamGroup.startTime}–${selectedExamGroup.endTime}` : selectedExamGroup.startTime}
+                  </span>
+                </h4>
+                <p className="text-xs text-slate-500 font-semibold mt-0.5">
+                  {selectedExamGroup.staffName} ·{' '}
+                  {selectedExamGroup.isBusyBlocking ? 'Đang chặn trùng giờ bác sĩ' : 'Phiếu cuối tuần — chỉ biểu thị, không chặn giờ'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedExamGroup(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="p-4 overflow-y-auto space-y-2">
+              {selectedExamGroup.items.map(item => (
+                <div key={item.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50/60 text-xs space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-black text-slate-800">{item.patientName}</span>
+                    <span className="font-mono text-[11px] font-bold text-slate-600 bg-white px-2 py-0.5 rounded border border-slate-200">
+                      HIS: {item.sourceTime}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500 font-medium">
+                    {item.hisRecordId && <span>Số phiếu: <strong className="text-slate-700">{item.hisRecordId}</strong></span>}
+                    {item.sourceDate !== item.date && (
+                      <span>Ghi ngày: <strong className="text-slate-700">{item.sourceDate}</strong> → Hiển thị ngày: <strong className="text-slate-700">{item.date}</strong></span>
+                    )}
+                    <span>Thời lượng: <strong className="text-slate-700">{item.isBusyBlocking ? `${item.durationMinutes} phút (chặn trùng)` : 'Không chặn giờ'}</strong></span>
+                  </div>
+                  {item.note && (
+                    <div className="text-[11px] text-slate-600 bg-white rounded-lg p-2 border border-slate-200/80 whitespace-pre-wrap break-words">
+                      {item.note}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {currentDept && (
         <ScheduleHistoryModal
