@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { Staff, Patient, Procedure, Appointment, AppointmentStatus, Department, DepartmentType, AttendanceRecord, AttendanceStatus, ConflictDetail, MachineShift, PatientStatus, BedType, InsuranceLevel, ProcedureCategory, PROCEDURE_CATEGORIES, UserAccount, UserRole } from '../types';
 import { Button } from './Button';
 
-import { checkConflict, addMinutesToTime, calculateAge, findAvailableSlot, timeStringToMinutes, minutesToTimeString, getAvailableTimeBlocks, getRoleLabel, getRoleShortLabel, formatDate, getAbbreviation, getLocalDateString, getLocalTimeMinutes, getPatientDischargeTag, isStaffResignedOnDate } from '../utils/timeUtils';
+import { checkConflict, addMinutesToTime, calculateAge, findAvailableSlot, timeStringToMinutes, minutesToTimeString, getAvailableTimeBlocks, getRoleLabel, getRoleShortLabel, formatDate, getAbbreviation, getLocalDateString, getLocalTimeMinutes, getPatientDischargeTag, isStaffResignedOnDate, isTimeOnlySupportProcedure } from '../utils/timeUtils';
 // Fix: Added LogOut to lucide-react imports
 import { AlertTriangle, Calendar, User, Activity, Search, UserPlus, Zap, Bed, Clock, Info, CheckCircle2, Monitor, Building2, Stethoscope, LogOut, ChevronDown, Plus, Trash2, X, Edit2, Shield, StickyNote, Check, Link2 } from 'lucide-react';
 import { DEPARTMENTS } from '../constants';
@@ -436,8 +436,25 @@ export const BookingModal: React.FC<BookingModalProps> = ({
   // Memoize patient appointments on the active date for faster conflict checking
   const patientAppointmentsOnDate = useMemo(() => {
     if (!formData.patientId || !formData.date) return [];
-    return appointments.filter(a => a.patientId === formData.patientId && a.date === formData.date && a.id !== formData.id);
+    return appointments.filter(
+      a =>
+        !a.isDeleted &&
+        a.patientId === formData.patientId &&
+        a.date === formData.date &&
+        a.id !== formData.id
+    );
   }, [formData.patientId, formData.date, appointments, formData.id]);
+
+  // Exclude Xét nghiệm, CĐHA, PHCN (and incompatible independent procedures) when checking if patient is busy for a shift
+  const patientBusyAppointmentsOnDate = useMemo(() => {
+    if (isTimeOnlySupportProcedure(currentProc, formData.deptId)) return [];
+    return patientAppointmentsOnDate.filter(a => {
+      const aProc = procedures.find(p => p.id === a.procedureId);
+      if (isTimeOnlySupportProcedure(aProc, a.deptId)) return false;
+      if (Boolean(currentProc?.isIndependent) !== Boolean(aProc?.isIndependent)) return false;
+      return true;
+    });
+  }, [patientAppointmentsOnDate, procedures, currentProc, formData.deptId]);
 
   useEffect(() => {
     if (isMachineShiftRequired && !hasManuallySelectedShift) {
@@ -2014,7 +2031,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                                 const capacity = currentProc?.machineCapacity || 1;
                                 const remainingSlots = capacity - shiftAppts.length;
                                 const isFull = remainingSlots <= 0;
-                                const isPatientBusy = patientAppointmentsOnDate.some(a => 
+                                const isPatientBusy = patientBusyAppointmentsOnDate.some(a => 
                                   (a.startTime < shift.endTime && shift.startTime < a.endTime)
                                 );
                                 const isSelected = formData.machineShiftId === shift.id;
@@ -2610,7 +2627,7 @@ export const BookingModal: React.FC<BookingModalProps> = ({
                                     const conflicts = getShiftConflicts(shift);
                                     
                                     // Check if patient is busy during this shift
-                                    const isPatientBusy = patientAppointmentsOnDate.some(a => 
+                                    const isPatientBusy = patientBusyAppointmentsOnDate.some(a => 
                                       (a.startTime < shift.endTime && shift.startTime < a.endTime)
                                     );
 

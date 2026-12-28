@@ -146,6 +146,54 @@ export const isExamLikeProcedure = (proc?: Procedure | null): boolean => {
   );
 };
 
+const normalizeDeptMatchText = (value?: string | null): string => {
+  if (!value) return '';
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .trim();
+};
+
+const isLabDeptId = (value?: string | null): boolean => {
+  const norm = normalizeDeptMatchText(value);
+  if (!norm) return false;
+  if (norm === 'dept_xetnghiem' || norm.includes('xetnghiem') || norm.includes('xet nghiem')) {
+    return true;
+  }
+  const dept = DEPARTMENTS.find(d => d.id.toLowerCase() === value!.toLowerCase().trim());
+  if (dept) {
+    const dName = normalizeDeptMatchText(dept.name);
+    if (dName.includes('xet nghiem')) return true;
+  }
+  return false;
+};
+
+const isTimeOnlySupportDeptId = (value?: string | null): boolean => {
+  if (isLabDeptId(value)) return true;
+  const norm = normalizeDeptMatchText(value);
+  if (!norm) return false;
+  if (
+    norm === 'dept_cdha' ||
+    norm === 'dept_phcn' ||
+    norm.includes('cdha') ||
+    norm.includes('chan doan hinh anh') ||
+    norm.includes('phcn') ||
+    norm.includes('phuc hoi chuc nang')
+  ) {
+    return true;
+  }
+  const dept = DEPARTMENTS.find(d => d.id.toLowerCase() === value!.toLowerCase().trim());
+  if (dept) {
+    const dName = normalizeDeptMatchText(dept.name);
+    if (dName.includes('chan doan hinh anh') || dName.includes('phuc hoi chuc nang')) {
+      return true;
+    }
+  }
+  return false;
+};
+
 /**
  * Returns true if a procedure/appointment belongs to Xét nghiệm (dept_xetnghiem).
  */
@@ -153,8 +201,7 @@ export const isLabProcedure = (
   proc?: Procedure | null,
   deptId?: string | null
 ): boolean => {
-  const effectiveDeptId = (proc?.deptId || deptId || '').toLowerCase().trim();
-  if (effectiveDeptId === 'dept_xetnghiem' || effectiveDeptId.includes('xetnghiem')) return true;
+  if (isLabDeptId(proc?.deptId) || isLabDeptId(deptId)) return true;
   if (proc?.id?.startsWith('pr_xn_') || proc?.id === 'pr5') return true;
   return false;
 };
@@ -163,23 +210,21 @@ export const isLabProcedure = (
  * Returns true if a procedure/appointment belongs to a time-only support department
  * synced from HIS (Xét nghiệm, CĐHA, PHCN).
  * These must NEVER count as overlapping/conflicting with clinical ward procedures,
- * doctor exams, or each other's synced timestamps.
+ * doctor exams, free-slot search, or each other's synced timestamps.
  */
 export const isTimeOnlySupportProcedure = (
   proc?: Procedure | null,
   deptId?: string | null
 ): boolean => {
   if (isLabProcedure(proc, deptId)) return true;
-  const effectiveDeptId = (proc?.deptId || deptId || '').toLowerCase().trim();
+  if (isTimeOnlySupportDeptId(proc?.deptId) || isTimeOnlySupportDeptId(deptId)) return true;
   if (
-    effectiveDeptId === 'dept_cdha' ||
-    effectiveDeptId === 'dept_phcn' ||
-    effectiveDeptId.includes('cdha') ||
-    effectiveDeptId.includes('phcn')
+    proc?.id?.startsWith('pr_cdha_') ||
+    proc?.id?.startsWith('pr_phcn_') ||
+    proc?.id === 'pr4'
   ) {
     return true;
   }
-  if (proc?.id?.startsWith('pr_cdha_') || proc?.id === 'pr4') return true;
   return false;
 };
 
@@ -547,7 +592,7 @@ const getDayAppointmentsFromCache = (arr: Appointment[], date: string): Appointm
     const map = new Map<string, Appointment[]>();
     for (let i = 0; i < arr.length; i++) {
       const a = arr[i];
-      if (!a.date) continue;
+      if (!a.date || a.isDeleted) continue;
       const list = map.get(a.date);
       if (list) {
         list.push(a);
@@ -782,11 +827,7 @@ export const checkConflict = (
     conflictDetails.push({ message: `Thực hiện lịch trình ngoài giờ hành chính (7:30-11:30 hoặc 13:30-17:30).`, level: 2 });
   }
 
-  const targetSupportDeptId = currentProc?.deptId || newApptData?.deptId || '';
-  const isTimeOnlySupportDept =
-    targetSupportDeptId === 'dept_xetnghiem' ||
-    targetSupportDeptId === 'dept_phcn' ||
-    targetSupportDeptId === 'dept_cdha';
+  const isTimeOnlySupportDept = isTimeOnlySupportProcedure(currentProc, newApptData?.deptId);
 
   const isUnassignedSupportPending = !staffId || staffId === 'temp'
     ? isTimeOnlySupportDept
@@ -1088,16 +1129,17 @@ export const checkConflict = (
       apptEnd = apptStart + duration;
     }
 
+    // Xét nghiệm, CĐHA, PHCN (time-only support depts) không tính trùng giờ với thủ thuật ở khoa và với nhau
+    // (kể cả khi kiểm tra trùng giờ bệnh nhân, giờ trống và giờ bận nhân sự).
+    const isEitherSupport =
+      isTimeOnlySupportDept ||
+      isTimeOnlySupportProcedure(apptProc, appt.deptId);
+
     if (patientId && appt.patientId === patientId) {
       // Cảnh báo nếu chỉ định cùng một lịch trình 2 lần trong ngày
       if (appt.procedureId === procedureId) {
         conflictDetails.push({ message: `Bệnh nhân đã có lịch trình "${apptProc?.name}" vào lúc ${appt.startTime}.`, level: 1 });
       }
-
-      // Xét nghiệm, CĐHA, PHCN (time-only support depts) không tính trùng giờ với thủ thuật ở khoa và với nhau.
-      const isEitherSupport =
-        isTimeOnlySupportProcedure(currentProc, newApptData?.deptId) ||
-        isTimeOnlySupportProcedure(apptProc, appt.deptId);
 
       // Bỏ qua kiểm tra trùng lịch bệnh nhân nếu một trong hai lịch trình là độc lập (hoặc thuộc Xét nghiệm/CĐHA/PHCN), nhưng vẫn cảnh báo nếu cả hai đều là độc lập
       if (!isEitherSupport && ((!currentProc?.isIndependent && !apptProc?.isIndependent) || (currentProc?.isIndependent && apptProc?.isIndependent))) {
@@ -1163,6 +1205,8 @@ export const checkConflict = (
         }
       }
     }
+
+    if (isEitherSupport) continue;
 
     const checkedStaffIdsInAppt = new Set<string>();
 

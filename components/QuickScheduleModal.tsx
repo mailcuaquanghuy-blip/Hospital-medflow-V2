@@ -380,7 +380,8 @@ export const QuickScheduleModal: React.FC<QuickScheduleModalProps> = ({
                 asst2BusyStart,
                 asst2BusyEnd,
                 restMinutes,
-                allowSameAssistant: allowSame
+                allowSameAssistant: allowSame,
+                deptId: procedure.deptId || currentDept.id
               }
             );
 
