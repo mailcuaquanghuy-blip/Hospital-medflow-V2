@@ -3,7 +3,7 @@ import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { Staff, Appointment, AppointmentStatus, Procedure, Patient, TimelineViewMode, Department, DepartmentType, UserAccount, UserRole, ScheduleSnapshot, AttendanceRecord, ConflictDetail, DoctorExamBlock, DoctorExamKind } from '../types';
 import { BUSINESS_HOURS, DEPARTMENTS } from '../constants';
 import { timeStringToMinutes, minutesToPixels, calculateAge, isInsideOfficeHours, getRoleLabel, minutesToTimeString, checkConflict, getLocalDateString, getPatientDischargeTag, getDoctorExamKindLabel, getDoctorExamAttendanceConflict, getDoctorExamProcedureConflicts } from '../utils/timeUtils';
-import { Zap, User, UserCog, Monitor, Filter, FilterX, Calendar, Bed, Clock, Search, Check, ChevronDown, ChevronUp, Printer, Building2, AlertTriangle, Info, Plus, RefreshCw, FileText, Link2, ArrowUpDown, History, CheckCircle2, BookmarkCheck, Loader2, X, Stethoscope } from 'lucide-react';
+import { Zap, User, UserCog, Monitor, Filter, FilterX, Calendar, Bed, Clock, Search, Check, ChevronDown, ChevronUp, Printer, Building2, AlertTriangle, Info, Plus, RefreshCw, FileText, Link2, ArrowUpDown, History, CheckCircle2, BookmarkCheck, Loader2, X, Stethoscope, Lock } from 'lucide-react';
 import { downloadCSV, copyTableToClipboard } from '../utils/csvUtils';
 import { getBaselineAppointments, getAllBaselineAppointments, setSessionBaseline, calculateDeviations, DeviationItem, formatDateVi } from '../utils/scheduleHistoryUtils';
 import { ScheduleHistoryModal } from './ScheduleHistoryModal';
@@ -2054,13 +2054,20 @@ export const Timeline: React.FC<TimelineProps> = ({
                                   ✕ Xóa lịch trình
                                 </span>
                               ) : isHisExam ? (
-                                <span className={`text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-md border shrink-0 ${
-                                  isWeekendExam
-                                    ? 'bg-white text-slate-500 border-dashed border-slate-300'
-                                    : 'bg-white/90 text-indigo-700 border-indigo-200'
-                                }`}>
-                                  {examShortTag}
-                                </span>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  {(hisExamBlock?.examKind === 'ADMISSION' || hisExamBlock?.examKind === 'DAILY') && (
+                                    <span className="inline-flex items-center gap-0.5 text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-md border bg-amber-50 text-amber-700 border-amber-200" title="Thủ thuật chặn trước — thủ thuật tại khoa phải thực hiện sau">
+                                      <Lock size={9} /> Chặn trước
+                                    </span>
+                                  )}
+                                  <span className={`text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-md border shrink-0 ${
+                                    isWeekendExam
+                                      ? 'bg-white text-slate-500 border-dashed border-slate-300'
+                                      : 'bg-white/90 text-indigo-700 border-indigo-200'
+                                  }`}>
+                                    {examShortTag}
+                                  </span>
+                                </div>
                               ) : devItem && (
                                 <span className={`text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-full border shrink-0 ${
                                   devItem.type === 'NEW' ? 'bg-emerald-50 text-emerald-700 border-emerald-300' : 'bg-amber-50 text-amber-700 border-amber-300'

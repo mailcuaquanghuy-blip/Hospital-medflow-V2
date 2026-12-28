@@ -2,7 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { X, Clock, Zap, Check, ChevronDown, Sparkles, AlertCircle, RefreshCw, User, HelpCircle, CheckCircle2, Plus, Link2 } from 'lucide-react';
 import { Button } from './Button';
 import { Patient, Appointment, Procedure, Staff, AttendanceRecord, AppointmentStatus, Department, AttendanceStatus, ProcedureCategory } from '../types';
-import { timeStringToMinutes, minutesToTimeString, checkConflict, getLocalDateString, getLocalTimeMinutes, isStaffResignedOnDate } from '../utils/timeUtils';
+import { timeStringToMinutes, minutesToTimeString, checkConflict, getLocalDateString, getLocalTimeMinutes, isStaffResignedOnDate, isPreRequisiteProcedure } from '../utils/timeUtils';
 import { db, doc, setDoc } from '../utils/dbService';
 
 const calculateAge = (dobString: string) => {
@@ -490,8 +490,10 @@ export const QuickScheduleModal: React.FC<QuickScheduleModalProps> = ({
       if (!a.isPriority && b.isPriority) return 1;
 
       if (a.patient.id === b.patient.id) {
-        if (a.procedure.isPreRequisite && !b.procedure.isPreRequisite) return -1;
-        if (!a.procedure.isPreRequisite && b.procedure.isPreRequisite) return 1;
+        const aPre = isPreRequisiteProcedure(a.procedure);
+        const bPre = isPreRequisiteProcedure(b.procedure);
+        if (aPre && !bPre) return -1;
+        if (!aPre && bPre) return 1;
         if (a.procedure.isPostRequisite && !b.procedure.isPostRequisite) return 1;
         if (!a.procedure.isPostRequisite && b.procedure.isPostRequisite) return -1;
       }

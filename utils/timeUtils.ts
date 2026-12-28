@@ -106,12 +106,29 @@ export const getDoctorExamAttendanceConflict = (
 };
 
 /**
+ * Returns true if a procedure acts as a prerequisite ("chặn trước — phải thực hiện đầu tiên")
+ * in its department. In addition to explicit `isPreRequisite`, `Khám hàng ngày` and
+ * `Đi buồng hàng ngày` are always treated as prerequisite procedures.
+ */
+export const isPreRequisiteProcedure = (proc?: Procedure | null): boolean => {
+  if (!proc) return false;
+  if (proc.isPreRequisite) return true;
+  const n = (proc.name || '').toLowerCase().trim();
+  return (
+    n.includes('khám hàng ngày') ||
+    n.includes('kham hang ngay') ||
+    n.includes('đi buồng hàng ngày') ||
+    n.includes('di buong hang ngay')
+  );
+};
+
+/**
  * Returns true if a procedure represents a doctor exam / ward round / admin entry
  * so that exam-vs-exam overlaps do NOT emit warnings (only exam-vs-procedure warns).
  */
 export const isExamLikeProcedure = (proc?: Procedure | null): boolean => {
   if (!proc) return false;
-  if (proc.isPreRequisite) return true;
+  if (isPreRequisiteProcedure(proc)) return true;
   const cat = (proc.category || '').toLowerCase().trim();
   if (cat === 'hành chính' || cat === 'hanh chinh') return true;
   const n = (proc.name || '').toLowerCase().trim();
@@ -239,7 +256,7 @@ export const getDoctorExamProcedureConflicts = (
         startTime: appt.startTime,
         endTime: appt.endTime,
         reason: 'PREREQ',
-        message: `Thủ thuật "${procName}" (${appt.startTime}–${appt.endTime}) trước/chưa qua giờ khám đầu ngày`,
+        message: `Thủ thuật "${procName}" (${appt.startTime}–${appt.endTime}) trước/chưa qua lịch chặn trước (${getDoctorExamKindLabel(block.examKind)} ${block.startTime}–${block.endTime})`,
       });
       continue;
     }
@@ -1013,30 +1030,37 @@ export const checkConflict = (
     }
   }
 
-  if (currentProc?.isPreRequisite && patientId) {
-    // 1. Check for existing blocking procedure in the same department
-    const existingBlockingInDept = dayAppointments.find(appt => {
-      if (appt.id === excludeAppointmentId || appt.patientId !== patientId) return false;
-      const apptProc = getProcFromCache(procedures, appt.procedureId);
-      return apptProc?.deptId === currentProc.deptId && apptProc?.isPreRequisite;
-    });
+  if (isPreRequisiteProcedure(currentProc) && patientId) {
+    // 1. Check for existing explicit blocking procedure in the same department
+    if (currentProc?.isPreRequisite) {
+      const existingBlockingInDept = dayAppointments.find(appt => {
+        if (appt.id === excludeAppointmentId || appt.patientId !== patientId) return false;
+        const apptProc = getProcFromCache(procedures, appt.procedureId);
+        return apptProc?.deptId === currentProc.deptId && apptProc?.isPreRequisite;
+      });
 
-    if (existingBlockingInDept) {
+      if (existingBlockingInDept) {
         const proc = getProcFromCache(procedures, existingBlockingInDept.procedureId);
         conflictDetails.push({ message: `Bệnh nhân đã có lịch trình chặn trước "${proc?.name}" thuộc khoa này. Mỗi bệnh nhân chỉ được tối đa 1 lịch trình chặn trước/khoa trong ngày.`, level: 1 });
+      }
     }
 
-    // 2. Check if this blocking procedure is placed after any non-independent procedure in the same department
+    // 2. Check if this blocking procedure is placed after any non-independent real procedure in the same department
     const hasPriorInDept = dayAppointments.some(appt => {
       if (appt.id === excludeAppointmentId || appt.patientId !== patientId) return false;
       const apptProc = getProcFromCache(procedures, appt.procedureId);
-      if (apptProc?.deptId !== currentProc.deptId || apptProc?.isIndependent || isTimeOnlySupportProcedure(apptProc, appt.deptId)) return false;
+      if (
+        apptProc?.deptId !== currentProc?.deptId ||
+        apptProc?.isIndependent ||
+        isTimeOnlySupportProcedure(apptProc, appt.deptId) ||
+        isExamLikeProcedure(apptProc)
+      ) return false;
       const apptStart = timeStringToMinutes(appt.startTime);
       return apptStart < startMin;
     });
 
     if (hasPriorInDept) {
-      conflictDetails.push({ message: `Lịch trình chặn trước này bắt buộc phải là lịch trình đầu tiên của khoa ${DEPARTMENTS.find(d => d.id === currentProc.deptId)?.name || ''} trong ngày.`, level: 1 });
+      conflictDetails.push({ message: `Lịch trình chặn trước này bắt buộc phải là lịch trình đầu tiên của khoa ${DEPARTMENTS.find(d => d.id === currentProc?.deptId)?.name || ''} trong ngày.`, level: 1 });
     }
   }
 
@@ -1130,7 +1154,7 @@ export const checkConflict = (
       }
       
       if (!isEitherSupport && !currentProc?.isIndependent && !apptProc?.isIndependent && apptProc?.deptId === currentProc?.deptId) {
-        if (apptProc?.isPreRequisite && startMin < apptStart) {
+        if (!isExamLikeProcedure(currentProc) && isPreRequisiteProcedure(apptProc) && startMin < apptStart) {
           conflictDetails.push({ message: `Khoa có lịch chặn trước "${apptProc?.name}" (${appt.startTime}), phải làm sau.`, level: 1 });
         }
 
