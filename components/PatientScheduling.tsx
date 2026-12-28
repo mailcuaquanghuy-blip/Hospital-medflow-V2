@@ -18,6 +18,7 @@ import { getBaselineAppointments, setSessionBaseline, calculateDeviations, Devia
 import { DEPARTMENTS, OFFICE_SHIFTS } from '../constants';
 import { db, doc, collection, setDoc, deleteDoc, writeBatch } from '../utils/dbService';
 import { TemplateProcModal } from './TemplateProcModal';
+import { extractLocalPartsFromDateTime } from '../utils/doctorExamSyncUtils';
 
 
 const getLocalDateString = (isoStr: string | null | undefined): string => {
@@ -122,15 +123,64 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
   const [dischargingPatient, setDischargingPatient] = useState<Patient | null>(null);
   const [dischargeDateInput, setDischargeDateInput] = useState<string>('');
 
-  const handleConfirmDischarge = async () => {
+  const getSyncedDischargeExam = (patientId: string): DoctorExamBlock | null => {
+    const matches = (doctorExamBlocks || []).filter(
+      b => b && b.patientId === patientId && b.examKind === 'DISCHARGE'
+    );
+    if (matches.length === 0) return null;
+    matches.sort((a, b) => `${b.sourceDate} ${b.sourceTime || b.startTime}`.localeCompare(`${a.sourceDate} ${a.sourceTime || a.startTime}`));
+    return matches[0];
+  };
+
+  const getDischargeMismatchWithHis = (p: Patient | null | undefined): { syncedExam: DoctorExamBlock; tickedLabel: string; hisLabel: string } | null => {
+    if (!p || p.status !== 'DISCHARGED') return null;
+    const syncedExam = getSyncedDischargeExam(p.id);
+    if (!syncedExam) return null;
+    const disParts = extractLocalPartsFromDateTime(p.dischargeDate);
+    if (!disParts || disParts.minutes < 0) return null;
+    const hisMinutes = timeStringToMinutes(syncedExam.startTime);
+    if (disParts.date === syncedExam.sourceDate && Math.abs(disParts.minutes - hisMinutes) <= 5) {
+      return null;
+    }
+    return {
+      syncedExam,
+      tickedLabel: `${formatDate(disParts.date)} ${disParts.hhmm}`,
+      hisLabel: `${formatDate(syncedExam.sourceDate)} ${syncedExam.startTime}`,
+    };
+  };
+
+  const handleConfirmDischarge = async (openSyncAfter = false) => {
     if (!canEditCurrentDept) {
       alert("Bạn không có quyền thay đổi trạng thái bệnh nhân ở khoa này.");
       return;
     }
-    if (dischargingPatient && onUpdateStatus) {
-      const result = await onUpdateStatus(dischargingPatient, PatientStatus.DISCHARGED, dischargeDateInput);
-      if (result !== false) {
-        setDischargingPatient(null);
+    if (!dischargingPatient || !onUpdateStatus) return;
+
+    // Warn before silently deleting appointments that fall after a placeholder/early discharge time
+    const pickedParts = extractLocalPartsFromDateTime(dischargeDateInput);
+    if (pickedParts && pickedParts.minutes >= 0) {
+      const affectedAppts = appointments.filter(a => {
+        if (!a || a.isDeleted || a.patientId !== dischargingPatient.id) return false;
+        if (a.date > pickedParts.date) return true;
+        if (a.date === pickedParts.date) {
+          const endMin = timeStringToMinutes(a.endTime || a.startTime || '00:00');
+          return endMin > pickedParts.minutes;
+        }
+        return false;
+      });
+      if (affectedAppts.length > 0) {
+        const proceed = window.confirm(
+          `Lưu ý: Có ${affectedAppts.length} thủ thuật sau mốc ${formatDate(pickedParts.date)} ${pickedParts.hhmm} sẽ bị xóa khỏi lịch.\n\nNếu bạn chỉ muốn tích ra viện trước để đồng bộ giờ kết thúc (RV) từ HIS, hãy bấm "Hủy" và chọn giờ muộn hơn rồi đồng bộ lại giờ RV sau.\n\nBạn vẫn muốn tiếp tục?`
+        );
+        if (!proceed) return;
+      }
+    }
+
+    const result = await onUpdateStatus(dischargingPatient, PatientStatus.DISCHARGED, dischargeDateInput);
+    if (result !== false) {
+      setDischargingPatient(null);
+      if (openSyncAfter && onOpenDoctorExamSync) {
+        onOpenDoctorExamSync('DISCHARGE');
       }
     }
   };
@@ -140,9 +190,11 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
       alert("Bạn không có quyền ra viện bệnh nhân ở khoa này.");
       return;
     }
-    const currentDischargeDate = p.dischargeDate 
-      ? p.dischargeDate.slice(0, 16) 
-      : `${currentDate}T${new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', hour12: false })}`;
+    const localParts = extractLocalPartsFromDateTime(p.dischargeDate);
+    const nowTime = new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', hour12: false });
+    const currentDischargeDate = localParts
+      ? `${localParts.date}T${localParts.hhmm || nowTime}`
+      : `${currentDate}T${nowTime}`;
     setDischargeDateInput(currentDischargeDate);
     setDischargingPatient(p);
   };
@@ -2536,15 +2588,31 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                 <div className="flex items-center gap-1.5">
                                   {selectedPatient.status === 'DISCHARGED' ? (
                                     <>
-                                      <button
-                                        type="button"
-                                        onClick={() => openDischargeModal(selectedPatient)}
-                                        className="text-xs font-bold px-2.5 py-1 rounded-xl shadow-2xs whitespace-nowrap border flex items-center gap-1.5 bg-rose-50 text-rose-700 hover:bg-rose-100 border-rose-200 cursor-pointer transition-all active:scale-95"
-                                        title="Chỉnh sửa ngày giờ ra viện của bệnh nhân"
-                                      >
-                                        <LogOut size={13} className="text-rose-500" />
-                                        <span>Sửa giờ ra viện</span>
-                                      </button>
+                                      {(() => {
+                                        const rvMismatch = getDischargeMismatchWithHis(selectedPatient);
+                                        return (
+                                          <button
+                                            type="button"
+                                            onClick={() => openDischargeModal(selectedPatient)}
+                                            className={`text-xs font-bold px-2.5 py-1 rounded-xl shadow-2xs whitespace-nowrap border flex items-center gap-1.5 cursor-pointer transition-all active:scale-95 ${
+                                              rvMismatch
+                                                ? 'bg-amber-50 text-amber-800 hover:bg-amber-100 border-amber-300'
+                                                : 'bg-rose-50 text-rose-700 hover:bg-rose-100 border-rose-200'
+                                            }`}
+                                            title={rvMismatch
+                                              ? `Giờ ra viện đã tích (${rvMismatch.tickedLabel}) lệch với giờ RV trên HIS (${rvMismatch.hisLabel}). Nhấn để cập nhật nhanh.`
+                                              : "Chỉnh sửa ngày giờ ra viện của bệnh nhân"}
+                                          >
+                                            <LogOut size={13} className={rvMismatch ? "text-amber-600" : "text-rose-500"} />
+                                            <span>Sửa giờ ra viện</span>
+                                            {rvMismatch && (
+                                              <span className="px-1.5 py-0.5 rounded-md bg-amber-200/80 text-amber-900 text-[9px] font-black uppercase">
+                                                Lệch RV
+                                              </span>
+                                            )}
+                                          </button>
+                                        );
+                                      })()}
                                       <button
                                         type="button"
                                         onClick={() => handleCancelDischarge(selectedPatient)}
@@ -3991,11 +4059,48 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                 </div>
               </div>
 
-              <div className="flex gap-3 w-full pt-4">
-                <Button onClick={() => setDischargingPatient(null)} variant="secondary" className="flex-1">HỦY</Button>
-                <Button onClick={handleConfirmDischarge} className="flex-1 bg-rose-600 hover:bg-rose-700">
-                  {dischargingPatient.status === 'DISCHARGED' ? 'CẬP NHẬT' : 'RA VIỆN'}
-                </Button>
+              {(() => {
+                const syncedRv = getSyncedDischargeExam(dischargingPatient.id);
+                if (syncedRv) {
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => setDischargeDateInput(`${syncedRv.sourceDate}T${syncedRv.startTime}`)}
+                      className="w-full px-3 py-2 rounded-2xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      title={`Áp dụng giờ khám ra viện (RV) từ HIS: ${syncedRv.sourceTime} — BS ${syncedRv.staffName}`}
+                    >
+                      <Stethoscope size={14} className="text-emerald-600 shrink-0" />
+                      <span>Dùng giờ RV HIS: {formatDate(syncedRv.sourceDate)} {syncedRv.startTime}</span>
+                    </button>
+                  );
+                }
+                if (!isSupportDept && onOpenDoctorExamSync) {
+                  return (
+                    <div className="w-full px-3 py-2 rounded-2xl bg-sky-50 border border-sky-200 text-sky-800 text-[11px] font-medium leading-snug text-left">
+                      Chưa có giờ RV từ HIS. Bạn có thể tích ra viện trước rồi bấm <strong>Lưu & Đồng bộ RV</strong> để lấy đúng giờ khám kết thúc.
+                    </div>
+                  );
+                }
+                return null;
+              })()}
+
+              <div className="flex flex-col gap-2 w-full pt-2">
+                <div className="flex gap-3 w-full">
+                  <Button onClick={() => setDischargingPatient(null)} variant="secondary" className="flex-1">HỦY</Button>
+                  <Button onClick={() => handleConfirmDischarge(false)} className="flex-1 bg-rose-600 hover:bg-rose-700">
+                    {dischargingPatient.status === 'DISCHARGED' ? 'CẬP NHẬT' : 'RA VIỆN'}
+                  </Button>
+                </div>
+                {!isSupportDept && onOpenDoctorExamSync && (
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmDischarge(true)}
+                    className="w-full py-2.5 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-black uppercase tracking-wide flex items-center justify-center gap-1.5 transition-all cursor-pointer active:scale-[0.98]"
+                  >
+                    <RefreshCw size={13} />
+                    <span>{dischargingPatient.status === 'DISCHARGED' ? 'Cập nhật & Đồng bộ RV' : 'Lưu & Đồng bộ RV'}</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>

@@ -129,6 +129,43 @@ export const isExamLikeProcedure = (proc?: Procedure | null): boolean => {
   );
 };
 
+/**
+ * Returns true if a procedure/appointment belongs to Xét nghiệm (dept_xetnghiem).
+ */
+export const isLabProcedure = (
+  proc?: Procedure | null,
+  deptId?: string | null
+): boolean => {
+  const effectiveDeptId = (proc?.deptId || deptId || '').toLowerCase().trim();
+  if (effectiveDeptId === 'dept_xetnghiem' || effectiveDeptId.includes('xetnghiem')) return true;
+  if (proc?.id?.startsWith('pr_xn_') || proc?.id === 'pr5') return true;
+  return false;
+};
+
+/**
+ * Returns true if a procedure/appointment belongs to a time-only support department
+ * synced from HIS (Xét nghiệm, CĐHA, PHCN).
+ * These must NEVER count as overlapping/conflicting with clinical ward procedures,
+ * doctor exams, or each other's synced timestamps.
+ */
+export const isTimeOnlySupportProcedure = (
+  proc?: Procedure | null,
+  deptId?: string | null
+): boolean => {
+  if (isLabProcedure(proc, deptId)) return true;
+  const effectiveDeptId = (proc?.deptId || deptId || '').toLowerCase().trim();
+  if (
+    effectiveDeptId === 'dept_cdha' ||
+    effectiveDeptId === 'dept_phcn' ||
+    effectiveDeptId.includes('cdha') ||
+    effectiveDeptId.includes('phcn')
+  ) {
+    return true;
+  }
+  if (proc?.id?.startsWith('pr_cdha_') || proc?.id === 'pr4') return true;
+  return false;
+};
+
 export interface DoctorExamProcedureConflictItem {
   apptId: string;
   patientName: string;
@@ -174,7 +211,8 @@ export const getDoctorExamProcedureConflicts = (
 
     const proc = getProcFromCache(procedures, appt.procedureId);
     // Strictly skip exam-like appointments (giờ khám trùng giờ khám thì không cảnh báo)
-    if (isExamLikeProcedure(proc)) continue;
+    // and time-only support services (Xét nghiệm, CĐHA, PHCN không tính trùng với thủ thuật/giờ khám ở khoa)
+    if (isExamLikeProcedure(proc) || isTimeOnlySupportProcedure(proc, appt.deptId)) continue;
 
     const aStart = timeStringToMinutes(appt.startTime);
     const aEnd = timeStringToMinutes(appt.endTime);
@@ -992,7 +1030,7 @@ export const checkConflict = (
     const hasPriorInDept = dayAppointments.some(appt => {
       if (appt.id === excludeAppointmentId || appt.patientId !== patientId) return false;
       const apptProc = getProcFromCache(procedures, appt.procedureId);
-      if (apptProc?.deptId !== currentProc.deptId || apptProc?.isIndependent) return false;
+      if (apptProc?.deptId !== currentProc.deptId || apptProc?.isIndependent || isTimeOnlySupportProcedure(apptProc, appt.deptId)) return false;
       const apptStart = timeStringToMinutes(appt.startTime);
       return apptStart < startMin;
     });
@@ -1006,7 +1044,7 @@ export const checkConflict = (
     const hasSubsequentInDept = dayAppointments.some(appt => {
       if (appt.id === excludeAppointmentId || appt.patientId !== patientId) return false;
       const apptProc = getProcFromCache(procedures, appt.procedureId);
-      if (apptProc?.deptId !== currentProc.deptId || apptProc?.isIndependent) return false;
+      if (apptProc?.deptId !== currentProc.deptId || apptProc?.isIndependent || isTimeOnlySupportProcedure(apptProc, appt.deptId)) return false;
       const apptStart = timeStringToMinutes(appt.startTime);
       return apptStart > startMin;
     });
@@ -1032,8 +1070,13 @@ export const checkConflict = (
         conflictDetails.push({ message: `Bệnh nhân đã có lịch trình "${apptProc?.name}" vào lúc ${appt.startTime}.`, level: 1 });
       }
 
-      // Bỏ qua kiểm tra trùng lịch bệnh nhân nếu một trong hai lịch trình là độc lập, nhưng vẫn cảnh báo nếu cả hai đều là độc lập
-      if ((!currentProc?.isIndependent && !apptProc?.isIndependent) || (currentProc?.isIndependent && apptProc?.isIndependent)) {
+      // Xét nghiệm, CĐHA, PHCN (time-only support depts) không tính trùng giờ với thủ thuật ở khoa và với nhau.
+      const isEitherSupport =
+        isTimeOnlySupportProcedure(currentProc, newApptData?.deptId) ||
+        isTimeOnlySupportProcedure(apptProc, appt.deptId);
+
+      // Bỏ qua kiểm tra trùng lịch bệnh nhân nếu một trong hai lịch trình là độc lập (hoặc thuộc Xét nghiệm/CĐHA/PHCN), nhưng vẫn cảnh báo nếu cả hai đều là độc lập
+      if (!isEitherSupport && ((!currentProc?.isIndependent && !apptProc?.isIndependent) || (currentProc?.isIndependent && apptProc?.isIndependent))) {
         const currentRest = newApptData?.restMinutes ?? currentProc?.restMinutes ?? 0;
         const apptRest = appt.restMinutes ?? apptProc?.restMinutes ?? 0;
         
@@ -1086,7 +1129,7 @@ export const checkConflict = (
         }
       }
       
-      if (!currentProc?.isIndependent && !apptProc?.isIndependent && apptProc?.deptId === currentProc?.deptId) {
+      if (!isEitherSupport && !currentProc?.isIndependent && !apptProc?.isIndependent && apptProc?.deptId === currentProc?.deptId) {
         if (apptProc?.isPreRequisite && startMin < apptStart) {
           conflictDetails.push({ message: `Khoa có lịch chặn trước "${apptProc?.name}" (${appt.startTime}), phải làm sau.`, level: 1 });
         }
@@ -1164,7 +1207,7 @@ export const checkConflict = (
   // Check doctor exam busy blocks (separate from patient appointments; weekend markers never block)
   // Only warn when a doctor exam conflicts with a real procedure — exam-vs-exam NEVER warns.
   const effectiveExamBlocks = doctorExamBlocks !== undefined ? doctorExamBlocks : globalDoctorExamBlocks;
-  if (effectiveExamBlocks.length > 0 && !isExamLikeProcedure(currentProc)) {
+  if (effectiveExamBlocks.length > 0 && !isExamLikeProcedure(currentProc) && !isTimeOnlySupportProcedure(currentProc, newApptData?.deptId)) {
     const blockingExamBlocks = effectiveExamBlocks.filter(
       b => b && b.isBusyBlocking && b.date === newDate
     );

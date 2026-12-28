@@ -167,7 +167,48 @@ const minutesToHHmmLocal = (totalMin: number): string => {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 };
 
+export const extractLocalPartsFromDateTime = (raw: unknown): { date: string; hhmm: string; minutes: number } | null => {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return null;
+  // Local datetime without timezone (e.g. "2026-12-25T13:38" or "2026-12-25 13:38:00")
+  const naiveMatch = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (naiveMatch && isValidIsoDateStr(naiveMatch[1])) {
+    const h = Number(naiveMatch[2]);
+    const m = Number(naiveMatch[3]);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      return {
+        date: naiveMatch[1],
+        hhmm: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
+        minutes: h * 60 + m,
+      };
+    }
+  }
+  // ISO string with timezone (e.g. "2026-12-25T06:38:00.000Z" saved by App.tsx) -> convert to local time
+  if (/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:\d{2})$/i.test(s)) {
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime())) {
+      const y = d.getFullYear();
+      const mo = String(d.getMonth() + 1).padStart(2, '0');
+      const da = String(d.getDate()).padStart(2, '0');
+      const h = d.getHours();
+      const m = d.getMinutes();
+      return {
+        date: `${y}-${mo}-${da}`,
+        hhmm: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
+        minutes: h * 60 + m,
+      };
+    }
+  }
+  const isoOnly = normalizeExamIsoDate(s);
+  if (isoOnly) {
+    return { date: isoOnly, hhmm: '', minutes: -1 };
+  }
+  return null;
+};
+
 const extractIsoDateFromDateTime = (raw: unknown): string => {
+  const parts = extractLocalPartsFromDateTime(raw);
+  if (parts?.date) return parts.date;
   const s = typeof raw === 'string' ? raw.trim() : '';
   if (!s) return '';
   const ymdMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
@@ -551,16 +592,12 @@ export const buildDoctorExamCandidates = async (params: {
     const isWeekendSat = timeInfo.seconds === '01' || explicitKind === 'WEEKEND_SAT';
     const isWeekendSun = timeInfo.seconds === '02' || explicitKind === 'WEEKEND_SUN';
 
+    const disLocal = extractLocalPartsFromDateTime(patient?.dischargeDate);
     const matchesDischargeTimeWindow = Boolean(
-      disIsoDate &&
-      sourceDate === disIsoDate &&
-      (() => {
-        const disTimeMatch = String(patient?.dischargeDate || '').match(/(\d{1,2}):(\d{2})/);
-        if (!disTimeMatch) return false;
-        const disMin = Number(disTimeMatch[1]) * 60 + Number(disTimeMatch[2]);
-        const curMin = timeStringToMinutes(timeInfo.hhmm);
-        return Math.abs(disMin - curMin) <= 20;
-      })()
+      disLocal &&
+      disLocal.minutes >= 0 &&
+      sourceDate === disLocal.date &&
+      Math.abs(disLocal.minutes - timeStringToMinutes(timeInfo.hhmm)) <= 20
     );
 
     const isDischargeCandidate = Boolean(

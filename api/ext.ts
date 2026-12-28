@@ -2764,6 +2764,7 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
             mainBusyStart: 0,
             mainBusyEnd: 0,
             deptId: spec.deptId,
+            ...(spec.deptId === 'dept_xetnghiem' || spec.deptId === 'dept_cdha' ? { isIndependent: true } : {}),
           };
           const { error: procErr } = await supabase
             .from('procedures')
@@ -3396,7 +3397,45 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
         return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
       };
 
+      const extractVnDateTimeParts = (raw: unknown): { date: string; hhmm: string; minutes: number } | null => {
+        const s = typeof raw === 'string' ? raw.trim() : '';
+        if (!s) return null;
+        const naiveMatch = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{1,2}):(\d{2})(?::\d{2})?$/);
+        if (naiveMatch && isValidIsoDate(naiveMatch[1])) {
+          const h = Number(naiveMatch[2]);
+          const m = Number(naiveMatch[3]);
+          if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+            return {
+              date: naiveMatch[1],
+              hhmm: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
+              minutes: h * 60 + m,
+            };
+          }
+        }
+        if (/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:\d{2})$/i.test(s)) {
+          const d = new Date(s);
+          if (!Number.isNaN(d.getTime())) {
+            // Convert explicitly to Vietnam time (UTC+7) so Vercel UTC runtime matches VN hospital timestamps
+            const vn = new Date(d.getTime() + 7 * 60 * 60 * 1000);
+            const y = vn.getUTCFullYear();
+            const mo = String(vn.getUTCMonth() + 1).padStart(2, '0');
+            const da = String(vn.getUTCDate()).padStart(2, '0');
+            const h = vn.getUTCHours();
+            const m = vn.getUTCMinutes();
+            return {
+              date: `${y}-${mo}-${da}`,
+              hhmm: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
+              minutes: h * 60 + m,
+            };
+          }
+        }
+        const dateOnly = normalizeExamIsoDate(s);
+        return dateOnly ? { date: dateOnly, hhmm: '', minutes: -1 } : null;
+      };
+
       const extractIsoDateFromDateTime = (raw: unknown): string => {
+        const parts = extractVnDateTimeParts(raw);
+        if (parts?.date) return parts.date;
         const s = typeof raw === 'string' ? raw.trim() : '';
         if (!s) return '';
         const ymdMatch = s.match(/^(\d{4}-\d{2}-\d{2})/);
@@ -3711,14 +3750,10 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
             (item?.isDischarge !== false && note && isDischargeText(note)) ||
             (
               item?.isDischarge !== false &&
-              disIsoDate &&
-              sourceDate === disIsoDate &&
               (() => {
-                const disTimeMatch = String(patient?.dischargeDate || '').match(/(\d{1,2}):(\d{2})/);
-                if (!disTimeMatch) return false;
-                const disMin = Number(disTimeMatch[1]) * 60 + Number(disTimeMatch[2]);
-                const curMin = timeStringToMinutes(timeInfo.hhmm);
-                return Math.abs(disMin - curMin) <= 20;
+                const disVn = extractVnDateTimeParts(patient?.dischargeDate);
+                if (!disVn || disVn.minutes < 0 || sourceDate !== disVn.date) return false;
+                return Math.abs(disVn.minutes - timeStringToMinutes(timeInfo.hhmm)) <= 20;
               })()
             )
           ) {

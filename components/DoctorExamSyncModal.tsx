@@ -17,9 +17,10 @@ import {
   DoctorExamSyncScope,
   buildDoctorExamCandidates,
   diffDoctorExamCandidates,
+  extractLocalPartsFromDateTime,
   isValidIsoDateStr,
 } from '../utils/doctorExamSyncUtils';
-import { getDoctorExamKindLabel, getDoctorExamAttendanceConflict } from '../utils/timeUtils';
+import { getDoctorExamKindLabel, getDoctorExamAttendanceConflict, timeStringToMinutes } from '../utils/timeUtils';
 import { LogOut } from 'lucide-react';
 
 interface DoctorExamSyncModalProps {
@@ -35,6 +36,7 @@ interface DoctorExamSyncModalProps {
   bridgeStatus?: DoctorExamBridgeStatus;
   onRequestReset?: () => void;
   onSyncCompleted?: () => void;
+  onApplyPatientDischargeTimes?: (updates: Array<{ patientId: string; dischargeDateIso: string }>) => Promise<boolean>;
 }
 
 type PreviewFilter = 'ACTIONABLE' | 'ALL' | 'SKIPPED';
@@ -70,6 +72,7 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
   bridgeStatus,
   onRequestReset,
   onSyncCompleted,
+  onApplyPatientDischargeTimes,
 }) => {
   const [syncScope, setSyncScope] = useState<DoctorExamSyncScope>(initialScope);
   const [fromDate, setFromDate] = useState<string>(activeDate);
@@ -86,8 +89,43 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [showBridgeGuide, setShowBridgeGuide] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [alsoUpdateDischargeTimes, setAlsoUpdateDischargeTimes] = useState(false);
 
   const isDischargeMode = syncScope === 'DISCHARGE';
+
+  const patientById = useMemo(() => {
+    const m = new Map<string, Patient>();
+    patients.forEach(p => m.set(p.id, p));
+    return m;
+  }, [patients]);
+
+  // Identify already-discharged patients whose ticked discharge time differs from the synced HIS RV exam time
+  const dischargeTimeUpdates = useMemo(() => {
+    if (!isDischargeMode || !syncPlan) return [] as Array<{ patientId: string; patientName: string; tickedLabel: string; hisLabel: string; dischargeDateIso: string }>;
+    const seen = new Set<string>();
+    const updates: Array<{ patientId: string; patientName: string; tickedLabel: string; hisLabel: string; dischargeDateIso: string }> = [];
+    for (const r of syncPlan.results) {
+      if (r.status === 'skipped' || !r.patientId || !r.startTime || !r.sourceDate) continue;
+      if (seen.has(r.patientId)) continue;
+      const pat = patientById.get(r.patientId);
+      if (!pat || pat.status !== 'DISCHARGED') continue;
+      const disParts = extractLocalPartsFromDateTime(pat.dischargeDate);
+      const hisMin = timeStringToMinutes(r.startTime);
+      if (disParts && disParts.minutes >= 0 && disParts.date === r.sourceDate && Math.abs(disParts.minutes - hisMin) <= 5) {
+        continue;
+      }
+      const iso = new Date(`${r.sourceDate}T${r.startTime}:00`).toISOString();
+      seen.add(r.patientId);
+      updates.push({
+        patientId: pat.id,
+        patientName: pat.name,
+        tickedLabel: disParts && disParts.minutes >= 0 ? `${formatPatientDateDdMmYyyy(disParts.date)} ${disParts.hhmm}` : 'Chưa rõ giờ',
+        hisLabel: `${formatPatientDateDdMmYyyy(r.sourceDate)} ${r.startTime}`,
+        dischargeDateIso: iso,
+      });
+    }
+    return updates;
+  }, [isDischargeMode, syncPlan, patientById]);
 
   // Sync scope when modal opens or when an incoming batch specifies a scope
   useEffect(() => {
@@ -293,7 +331,16 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
         setSaveError('Lưu chưa hoàn tất. Một số phiếu giờ khám không lưu được lên cơ sở dữ liệu.');
         return;
       }
-      const msg = `Đã lưu ${syncPlan.upserts.length} phiếu giờ khám BS (${syncPlan.created} mới, ${syncPlan.updated} cập nhật).`;
+      let extraMsg = '';
+      if (isDischargeMode && alsoUpdateDischargeTimes && dischargeTimeUpdates.length > 0 && onApplyPatientDischargeTimes) {
+        const updatedOk = await onApplyPatientDischargeTimes(
+          dischargeTimeUpdates.map(u => ({ patientId: u.patientId, dischargeDateIso: u.dischargeDateIso }))
+        );
+        if (updatedOk) {
+          extraMsg = ` Đồng thời đã cập nhật giờ ra viện cho ${dischargeTimeUpdates.length} BN.`;
+        }
+      }
+      const msg = `Đã lưu ${syncPlan.upserts.length} phiếu giờ khám BS (${syncPlan.created} mới, ${syncPlan.updated} cập nhật).${extraMsg}`;
       setSaveSuccessMsg(msg);
       try {
         window.postMessage({
@@ -312,6 +359,24 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
       onSyncCompleted?.();
     } catch (err: any) {
       setSaveError(err?.message || 'Có lỗi khi lưu giờ khám bác sĩ.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleApplyDischargeTimesOnly = async () => {
+    if (dischargeTimeUpdates.length === 0 || !onApplyPatientDischargeTimes || isSaving) return;
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      const ok = await onApplyPatientDischargeTimes(
+        dischargeTimeUpdates.map(u => ({ patientId: u.patientId, dischargeDateIso: u.dischargeDateIso }))
+      );
+      if (ok) {
+        setSaveSuccessMsg(`Đã cập nhật giờ ra viện cho ${dischargeTimeUpdates.length} BN theo giờ RV trên HIS.`);
+      } else {
+        setSaveError('Không thể cập nhật giờ ra viện cho bệnh nhân.');
+      }
     } finally {
       setIsSaving(false);
     }
@@ -760,8 +825,26 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
                                 <span className="text-slate-300">—</span>
                               )}
                             </td>
-                            <td className="px-3 py-2 max-w-[160px] truncate font-medium text-slate-700" title={row.patientName}>
-                              {row.patientName || '—'}
+                            <td className="px-3 py-2 max-w-[180px] font-medium text-slate-700" title={row.patientName}>
+                              <div className="truncate">{row.patientName || '—'}</div>
+                              {isDischargeMode && row.status !== 'skipped' && row.patientId && (() => {
+                                const pat = patientById.get(row.patientId);
+                                if (!pat) return null;
+                                if (pat.status !== 'DISCHARGED') {
+                                  return <div className="text-[10px] font-semibold text-slate-400">Chưa tích ra viện</div>;
+                                }
+                                const disParts = extractLocalPartsFromDateTime(pat.dischargeDate);
+                                const hisMin = row.startTime ? timeStringToMinutes(row.startTime) : -1;
+                                const isMatch = disParts && disParts.minutes >= 0 && disParts.date === row.sourceDate && Math.abs(disParts.minutes - hisMin) <= 5;
+                                if (isMatch) {
+                                  return <div className="text-[10px] font-bold text-emerald-600">Khớp giờ RV đã tích</div>;
+                                }
+                                return (
+                                  <div className="text-[10px] font-bold text-amber-700">
+                                    Đã tích {disParts?.hhmm || '--:--'} → HIS {row.startTime}
+                                  </div>
+                                );
+                              })()}
                             </td>
                             <td className="px-3 py-2 max-w-[150px] truncate text-slate-600" title={row.staffName}>
                               {row.staffName || '—'}
@@ -846,9 +929,23 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0">
-          <div className="text-[11px] text-slate-500 font-medium">
-            Lưu riêng khối giờ khám BS (`sys_docexam_*`), không ảnh hưởng thủ thuật BN đang có.
+        <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="text-[11px] text-slate-500 font-medium flex flex-col gap-1">
+            {isDischargeMode && dischargeTimeUpdates.length > 0 && onApplyPatientDischargeTimes && syncPlan && syncPlan.upserts.length > 0 && !saveSuccessMsg ? (
+              <label className="inline-flex items-center gap-2 text-xs font-bold text-rose-800 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={alsoUpdateDischargeTimes}
+                  onChange={e => setAlsoUpdateDischargeTimes(e.target.checked)}
+                  className="rounded border-rose-300 text-rose-600 focus:ring-rose-400"
+                />
+                <span>
+                  Cập nhật luôn giờ ra viện cho {dischargeTimeUpdates.length} BN lệch giờ theo giờ RV HIS
+                </span>
+              </label>
+            ) : (
+              <span>Lưu riêng khối giờ khám BS (`sys_docexam_*`), không tự ý sửa dữ liệu BN đang có.</span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -858,6 +955,17 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
             >
               Đóng
             </button>
+            {isDischargeMode && syncPlan && syncPlan.upserts.length === 0 && dischargeTimeUpdates.length > 0 && onApplyPatientDischargeTimes && !saveSuccessMsg && (
+              <button
+                type="button"
+                onClick={handleApplyDischargeTimesOnly}
+                disabled={isSaving || isAnalyzing}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black uppercase tracking-wider shadow-sm cursor-pointer transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isSaving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+                <span>Cập nhật giờ RV ({dischargeTimeUpdates.length} BN)</span>
+              </button>
+            )}
             {syncPlan && syncPlan.upserts.length > 0 && !saveSuccessMsg && (
               <button
                 type="button"

@@ -3850,6 +3850,26 @@ const App: React.FC = () => {
               if (blocks !== null) setDoctorExamBlocks(blocks);
             });
           }}
+          onApplyPatientDischargeTimes={async (updates) => {
+            if (!canEditCurrentDept || updates.length === 0) return false;
+            try {
+              const nowIso = new Date().toISOString();
+              const updateMap = new Map(updates.map(u => [u.patientId, u.dischargeDateIso]));
+              const toSave = patients
+                .filter(p => updateMap.has(p.id))
+                .map(p => ({ ...p, dischargeDate: updateMap.get(p.id)!, updatedAt: nowIso }));
+              if (toSave.length === 0) return false;
+              const now = Date.now();
+              lastUserActionTimeRef.current = now;
+              toSave.forEach(p => recentlyUpdatedPatientsRef.current.set(p.id, { patient: p, timestamp: now }));
+              setPatients(prev => prev.map(item => updateMap.has(item.id) ? { ...item, dischargeDate: updateMap.get(item.id)!, updatedAt: nowIso } : item));
+              await Promise.all(toSave.map(p => setDoc(doc(db, "patients", p.id), p)));
+              return true;
+            } catch (err) {
+              console.error('Failed to sync discharge times from HIS RV:', err);
+              return false;
+            }
+          }}
         />
       )}
 
