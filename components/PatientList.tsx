@@ -5,8 +5,8 @@ import { Button } from './Button';
 import { DateTimePicker } from './DateTimePicker';
 import { DateInput } from './DateInput';
 import { TimeInput } from './TimeInput';
-import { Search, Plus, User, MapPin, Bed, LogOut, FileText, Edit3, Printer, Send, Activity, FlaskConical, HeartPulse, CheckCircle2, Clock, Building2, Filter, Calendar, CheckSquare, Trash2, AlertTriangle, Power, CheckCircle, RotateCcw, X, XCircle, Pill, ChevronDown, DoorOpen, Download, Shield, Upload, ArrowUpDown, ArrowUp, ArrowDown, ArrowUpAZ, ArrowDownZA, Check, Wrench, RefreshCw } from 'lucide-react';
-import { calculateAge, getAbbreviation, timeStringToMinutes, getPatientDischargeTag } from '../utils/timeUtils';
+import { Search, Plus, User, MapPin, Bed, LogOut, FileText, Edit3, Printer, Send, Activity, FlaskConical, HeartPulse, CheckCircle2, Clock, Building2, Filter, Calendar, CheckSquare, Trash2, AlertTriangle, AlertCircle, Power, CheckCircle, RotateCcw, X, XCircle, Pill, ChevronDown, DoorOpen, Download, Shield, Upload, ArrowUpDown, ArrowUp, ArrowDown, ArrowUpAZ, ArrowDownZA, Check, Wrench, RefreshCw } from 'lucide-react';
+import { calculateAge, getAbbreviation, timeStringToMinutes, getPatientDischargeTag, formatDate, isTimeOnlySupportProcedure } from '../utils/timeUtils';
 import { DEPARTMENTS } from '../constants';
 import { Appointment, Procedure, Staff } from '../types';
 import { downloadCSV, parseCSV } from '../utils/csvUtils';
@@ -134,6 +134,107 @@ export const PatientList: React.FC<PatientListProps> = ({
   const [openReferralMenuPatientId, setOpenReferralMenuPatientId] = useState<string | null>(null);
   // State cho dropdown menu tác vụ quản lý (cờ lê) của từng bệnh nhân
   const [openActionsMenuPatientId, setOpenActionsMenuPatientId] = useState<string | null>(null);
+  // State cho popover chi tiết trùng giờ khi di chuột vào dấu chấm than trên chuyên khoa gửi khám
+  const [hoveredReferralConflict, setHoveredReferralConflict] = useState<{
+    x: number;
+    y: number;
+    label: string;
+    items: Array<{
+      date: string;
+      supportName: string;
+      supportStart: string;
+      supportEnd: string;
+      wardName: string;
+      wardStart: string;
+      wardEnd: string;
+    }>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!hoveredReferralConflict) return;
+    const clear = () => setHoveredReferralConflict(null);
+    window.addEventListener('scroll', clear, true);
+    return () => window.removeEventListener('scroll', clear, true);
+  }, [hoveredReferralConflict]);
+
+  const specialtyOverlapMap = useMemo(() => {
+    const result = new Map<
+      string,
+      Array<{
+        date: string;
+        supportName: string;
+        supportStart: string;
+        supportEnd: string;
+        wardName: string;
+        wardStart: string;
+        wardEnd: string;
+      }>
+    >();
+    if (!currentDept || currentDept.type === DepartmentType.SUPPORT) return result;
+
+    const procById = new Map<string, Procedure>();
+    procedures.forEach(pr => procById.set(pr.id, pr));
+
+    const buckets = new Map<string, Appointment[]>();
+    for (const a of appointments) {
+      if (!a || a.isDeleted || !a.patientId || !a.date || !a.startTime || !a.endTime) continue;
+      const key = `${a.patientId}|${a.date}`;
+      const list = buckets.get(key);
+      if (list) list.push(a);
+      else buckets.set(key, [a]);
+    }
+
+    buckets.forEach((dayAppts, key) => {
+      const [patientId, date] = key.split('|');
+      const wardAppts: Array<{ a: Appointment; proc?: Procedure; start: number; end: number }> = [];
+      const supportAppts: Array<{ a: Appointment; proc?: Procedure; deptId: string; start: number; end: number }> = [];
+
+      for (const a of dayAppts) {
+        const proc = procById.get(a.procedureId);
+        const effDeptId = proc?.deptId || a.deptId || '';
+        const start = timeStringToMinutes(a.startTime);
+        let end = timeStringToMinutes(a.endTime);
+        if (start > end) {
+          end = start + (proc?.durationMinutes || 25);
+        }
+        const rest = a.restMinutes ?? proc?.restMinutes ?? 0;
+        const patientEnd = end + rest;
+
+        if (isTimeOnlySupportProcedure(proc, a.deptId) && effDeptId !== currentDept.id) {
+          supportAppts.push({ a, proc, deptId: effDeptId, start, end: patientEnd });
+        } else if (effDeptId === currentDept.id && !isTimeOnlySupportProcedure(proc, a.deptId)) {
+          wardAppts.push({ a, proc, start, end: patientEnd });
+        }
+      }
+
+      if (wardAppts.length === 0 || supportAppts.length === 0) return;
+
+      for (const sup of supportAppts) {
+        for (const w of wardAppts) {
+          if (Math.max(sup.start, w.start) <= Math.min(sup.end, w.end)) {
+            const mapKey = `${patientId}|${sup.deptId}`;
+            const list = result.get(mapKey) || [];
+            list.push({
+              date,
+              supportName: sup.proc?.name || 'Thủ thuật',
+              supportStart: sup.a.startTime,
+              supportEnd: sup.a.endTime,
+              wardName: w.proc?.name || 'Thủ thuật khoa',
+              wardStart: w.a.startTime,
+              wardEnd: w.a.endTime,
+            });
+            result.set(mapKey, list);
+          }
+        }
+      }
+    });
+
+    result.forEach(list => {
+      list.sort((a, b) => a.date.localeCompare(b.date) || a.supportStart.localeCompare(b.supportStart));
+    });
+
+    return result;
+  }, [appointments, procedures, currentDept]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -1832,14 +1933,14 @@ export const PatientList: React.FC<PatientListProps> = ({
                         )}
                       </div>
                     ) : (
-                      <div className="flex flex-col items-center justify-center gap-2 min-w-[220px]">
-                        {/* Hiển thị thẻ các chuyên khoa đã gửi khám cùng ngày giờ */}
+                      <div className="flex flex-col items-center justify-center gap-1.5 min-w-[200px]">
+                        {/* Hiển thị gọn các chuyên khoa đã gửi khám (di chuột để xem chi tiết) */}
                         {p.referrals && p.referrals.length > 0 && (
-                          <div className="flex flex-wrap gap-2 items-center justify-center w-full">
+                          <div className="flex flex-wrap gap-1.5 items-center justify-center w-full">
                             {p.referrals.map((ref, rIdx) => {
                               const spec = referralSpecialties.find(s => s.id === ref.specialty);
                               const label = spec?.label || ref.specialty.replace('dept_', '').toUpperCase();
-                              const icon = spec?.icon || <Activity size={13} />;
+                              const icon = spec?.icon || <Activity size={12} />;
                               const badgeBg = spec?.badgeColor || 'bg-blue-50 text-blue-700 border-blue-200';
                               const dateTimeStr = formatReferralDateTime(ref);
 
@@ -1856,60 +1957,76 @@ export const PatientList: React.FC<PatientListProps> = ({
                                     .filter(Boolean)
                                 : [];
 
+                              const detailLines: string[] = [`${label}${ref.status === 'FINISHED' ? ' (Xong)' : ''}`];
+                              if (dateTimeStr) detailLines.push(`Gửi lúc: ${dateTimeStr}`);
+                              if (specAppts.length > 0) {
+                                specAppts.forEach(sa => {
+                                  const pr = procedures.find(x => x.id === sa.procedureId);
+                                  detailLines.push(`• ${sa.startTime} ${pr?.name || 'Thủ thuật'}`);
+                                });
+                              } else if (fallbackProcs.length > 0) {
+                                detailLines.push(`Chỉ định: ${fallbackProcs.map((pr: any) => pr.name).join(', ')}`);
+                              }
+
+                              const refOverlaps = specialtyOverlapMap.get(`${p.id}|${ref.specialty}`) || [];
+                              const hasRefOverlap = refOverlaps.length > 0;
+                              const overlapTooltip = hasRefOverlap
+                                ? [
+                                    `Trùng giờ ${label} với thủ thuật khoa:`,
+                                    ...refOverlaps.map(
+                                      ov => `${formatDate(ov.date)}: ${ov.supportName} (${ov.supportStart}–${ov.supportEnd}) trùng ${ov.wardName} (${ov.wardStart}–${ov.wardEnd})`
+                                    ),
+                                  ].join('\n')
+                                : '';
+
                               return (
-                                <div 
-                                  key={rIdx} 
-                                  className={`flex flex-col px-3 py-1.5 rounded-xl border shadow-xs text-left transition-all max-w-[260px] ${badgeBg} ${ref.status === 'FINISHED' ? 'opacity-70' : ''}`}
+                                <div
+                                  key={rIdx}
+                                  title={detailLines.join('\n')}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border shadow-2xs transition-all whitespace-nowrap ${badgeBg} ${
+                                    hasRefOverlap ? 'border-rose-400 ring-1 ring-rose-200' : ''
+                                  } ${ref.status === 'FINISHED' ? 'opacity-70' : ''}`}
                                 >
-                                  <div className="flex items-center justify-between gap-2.5">
-                                    <span className="flex items-center gap-1.5 font-black text-xs uppercase tracking-wide">
-                                      {icon}
-                                      <span>{label}</span>
+                                  <span className="inline-flex items-center gap-1 font-black text-[11px] uppercase tracking-wide leading-none">
+                                    {icon}
+                                    <span>{label}</span>
+                                  </span>
+                                  {hasRefOverlap && (
+                                    <span
+                                      className="inline-flex items-center justify-center text-rose-600 hover:text-rose-700 cursor-help shrink-0"
+                                      title={overlapTooltip}
+                                      onMouseEnter={(e) => {
+                                        e.stopPropagation();
+                                        const rect = e.currentTarget.getBoundingClientRect();
+                                        setHoveredReferralConflict({
+                                          x: rect.left + rect.width / 2,
+                                          y: rect.bottom + 8,
+                                          label,
+                                          items: refOverlaps,
+                                        });
+                                      }}
+                                      onMouseLeave={() => setHoveredReferralConflict(null)}
+                                    >
+                                      <AlertCircle size={13} strokeWidth={2.6} />
                                     </span>
-                                    {ref.status === 'FINISHED' ? (
-                                      <span className="text-[10px] font-extrabold bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded">Xong</span>
-                                    ) : (
-                                      p.admittedByDeptId === currentDept.id && (
-                                        <button 
-                                          onClick={(e) => { 
-                                           e.stopPropagation(); 
-                                           if (window.confirm(`Hủy gửi khám chuyên khoa ${label} cho bệnh nhân ${p.name}?`)) {
-                                             onCancelReferral(p.id, ref.specialty); 
-                                           }
-                                         }} 
-                                         className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 p-0.5 rounded transition-colors"
-                                         title="Hủy gửi khám"
-                                       >
-                                         <X size={12} />
-                                       </button>
-                                      )
-                                    )}
-                                  </div>
-                                  <div className="text-[10px] font-bold text-slate-500 flex items-center gap-1.5 mt-0.5 font-mono">
-                                    <Clock size={11} className="text-slate-400 shrink-0" />
-                                    <span>{dateTimeStr}</span>
-                                  </div>
-                                  {specAppts.length > 0 && (
-                                    <div className="mt-1.5 pt-1 border-t border-black/10 flex flex-col gap-0.5">
-                                      {specAppts.map(sa => {
-                                        const pr = procedures.find(x => x.id === sa.procedureId);
-                                        return (
-                                          <div key={sa.id} className="text-[11px] font-semibold text-slate-700 flex items-center gap-1.5 truncate">
-                                            <span className="font-mono font-bold text-[10px] text-slate-500 shrink-0">{sa.startTime}</span>
-                                            <span className="truncate">{pr?.name || 'Thủ thuật'}</span>
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
                                   )}
-                                  {specAppts.length === 0 && fallbackProcs.length > 0 && (
-                                    <div className="mt-1.5 pt-1 border-t border-black/10 flex flex-wrap gap-1">
-                                      {fallbackProcs.map((pr: any) => (
-                                        <span key={pr.id} className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white/70 text-slate-700 truncate max-w-[180px]">
-                                          {pr.name}
-                                        </span>
-                                      ))}
-                                    </div>
+                                  {ref.status === 'FINISHED' ? (
+                                    <span className="text-[9px] font-extrabold bg-emerald-100 text-emerald-800 px-1 py-0.5 rounded leading-none">Xong</span>
+                                  ) : (
+                                    p.admittedByDeptId === currentDept.id && (
+                                      <button
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          if (window.confirm(`Hủy gửi khám chuyên khoa ${label} cho bệnh nhân ${p.name}?`)) {
+                                            onCancelReferral(p.id, ref.specialty);
+                                          }
+                                        }}
+                                        className="text-slate-400 hover:text-rose-600 hover:bg-rose-50 p-0.5 rounded transition-colors cursor-pointer"
+                                        title="Hủy gửi khám"
+                                      >
+                                        <X size={11} />
+                                      </button>
+                                    )
                                   )}
                                 </div>
                               );
@@ -2697,6 +2814,48 @@ export const PatientList: React.FC<PatientListProps> = ({
           </div>
         </div>
       )}
+
+      {hoveredReferralConflict && (() => {
+        const groupedByDate = new Map<string, typeof hoveredReferralConflict.items>();
+        hoveredReferralConflict.items.forEach(item => {
+          const list = groupedByDate.get(item.date) || [];
+          list.push(item);
+          groupedByDate.set(item.date, list);
+        });
+        const uniqueDates = Array.from(groupedByDate.keys());
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+        const tooltipWidth = 320;
+        const left = Math.min(Math.max(12, hoveredReferralConflict.x - tooltipWidth / 2), vw - tooltipWidth - 12);
+        const top = hoveredReferralConflict.y > vh - 200 ? Math.max(12, hoveredReferralConflict.y - 160) : hoveredReferralConflict.y;
+
+        return (
+          <div
+            className="fixed z-[9999] pointer-events-none bg-slate-900 text-white rounded-xl shadow-2xl border border-rose-500/50 p-3 text-left"
+            style={{ left, top, width: tooltipWidth }}
+          >
+            <div className="flex items-center gap-1.5 text-[11px] font-black text-rose-300 uppercase tracking-wide pb-1.5 mb-1.5 border-b border-white/15">
+              <AlertCircle size={13} className="text-rose-400 shrink-0" />
+              <span>Trùng giờ {hoveredReferralConflict.label} ({uniqueDates.length} ngày)</span>
+            </div>
+            <div className="space-y-1.5 max-h-56 overflow-y-auto">
+              {uniqueDates.map(d => (
+                <div key={d} className="text-[11px] leading-snug">
+                  <div className="font-bold text-amber-300 font-mono">{formatDate(d)}</div>
+                  {(groupedByDate.get(d) || []).map((ov, i) => (
+                    <div key={i} className="text-slate-100 pl-2">
+                      • <span className="font-semibold">{ov.supportName}</span>{' '}
+                      <span className="font-mono text-rose-200">({ov.supportStart}–{ov.supportEnd})</span> trùng{' '}
+                      <span className="font-semibold">{ov.wardName}</span>{' '}
+                      <span className="font-mono text-slate-300">({ov.wardStart}–{ov.wardEnd})</span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

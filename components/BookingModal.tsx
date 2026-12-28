@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { Staff, Patient, Procedure, Appointment, AppointmentStatus, Department, DepartmentType, AttendanceRecord, AttendanceStatus, ConflictDetail, MachineShift, PatientStatus, BedType, InsuranceLevel, ProcedureCategory, PROCEDURE_CATEGORIES, UserAccount, UserRole } from '../types';
 import { Button } from './Button';
 
-import { checkConflict, addMinutesToTime, calculateAge, findAvailableSlot, timeStringToMinutes, minutesToTimeString, getAvailableTimeBlocks, getRoleLabel, getRoleShortLabel, formatDate, getAbbreviation, getLocalDateString, getLocalTimeMinutes, getPatientDischargeTag, isStaffResignedOnDate, isTimeOnlySupportProcedure } from '../utils/timeUtils';
+import { checkConflict, addMinutesToTime, calculateAge, findAvailableSlot, timeStringToMinutes, minutesToTimeString, getAvailableTimeBlocks, getRoleLabel, getRoleShortLabel, formatDate, getAbbreviation, getLocalDateString, getLocalTimeMinutes, getPatientDischargeTag, isStaffResignedOnDate, isTimeOnlySupportProcedure, isLabProcedure } from '../utils/timeUtils';
 // Fix: Added LogOut to lucide-react imports
 import { AlertTriangle, Calendar, User, Activity, Search, UserPlus, Zap, Bed, Clock, Info, CheckCircle2, Monitor, Building2, Stethoscope, LogOut, ChevronDown, Plus, Trash2, X, Edit2, Shield, StickyNote, Check, Link2 } from 'lucide-react';
 import { DEPARTMENTS } from '../constants';
@@ -445,13 +445,18 @@ export const BookingModal: React.FC<BookingModalProps> = ({
     );
   }, [formData.patientId, formData.date, appointments, formData.id]);
 
-  // Exclude Xét nghiệm, CĐHA, PHCN (and incompatible independent procedures) when checking if patient is busy for a shift
+  // Count Xét nghiệm, CĐHA, PHCN as busy for the patient when suggesting shifts for ward procedures.
+  // Only skip deleted appointments, same-draw lab-vs-lab, and non-support independent procedures.
   const patientBusyAppointmentsOnDate = useMemo(() => {
-    if (isTimeOnlySupportProcedure(currentProc, formData.deptId)) return [];
+    const isCurrentSupport = isTimeOnlySupportProcedure(currentProc, formData.deptId);
+    const isCurrentLab = isLabProcedure(currentProc, formData.deptId);
     return patientAppointmentsOnDate.filter(a => {
       const aProc = procedures.find(p => p.id === a.procedureId);
-      if (isTimeOnlySupportProcedure(aProc, a.deptId)) return false;
-      if (Boolean(currentProc?.isIndependent) !== Boolean(aProc?.isIndependent)) return false;
+      const isApptSupport = isTimeOnlySupportProcedure(aProc, a.deptId);
+      if (isCurrentLab && isLabProcedure(aProc, a.deptId)) return false;
+      if (!isCurrentSupport && !isApptSupport && Boolean(currentProc?.isIndependent) !== Boolean(aProc?.isIndependent)) {
+        return false;
+      }
       return true;
     });
   }, [patientAppointmentsOnDate, procedures, currentProc, formData.deptId]);

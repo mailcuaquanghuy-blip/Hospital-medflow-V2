@@ -209,8 +209,8 @@ export const isLabProcedure = (
 /**
  * Returns true if a procedure/appointment belongs to a time-only support department
  * synced from HIS (Xét nghiệm, CĐHA, PHCN).
- * These must NEVER count as overlapping/conflicting with clinical ward procedures,
- * doctor exams, free-slot search, or each other's synced timestamps.
+ * Patient time overlaps between clinical ward procedures and these services MUST still
+ * warn (level 1) and be avoided when finding free slots; they only skip performer/machine checks.
  */
 export const isTimeOnlySupportProcedure = (
   proc?: Procedure | null,
@@ -1129,11 +1129,11 @@ export const checkConflict = (
       apptEnd = apptStart + duration;
     }
 
-    // Xét nghiệm, CĐHA, PHCN (time-only support depts) không tính trùng giờ với thủ thuật ở khoa và với nhau
-    // (kể cả khi kiểm tra trùng giờ bệnh nhân, giờ trống và giờ bận nhân sự).
-    const isEitherSupport =
-      isTimeOnlySupportDept ||
-      isTimeOnlySupportProcedure(apptProc, appt.deptId);
+    const isApptSupport = isTimeOnlySupportProcedure(apptProc, appt.deptId);
+    const isEitherSupport = isTimeOnlySupportDept || isApptSupport;
+    const isBothLab =
+      isLabProcedure(currentProc, newApptData?.deptId) &&
+      isLabProcedure(apptProc, appt.deptId);
 
     if (patientId && appt.patientId === patientId) {
       // Cảnh báo nếu chỉ định cùng một lịch trình 2 lần trong ngày
@@ -1141,8 +1141,17 @@ export const checkConflict = (
         conflictDetails.push({ message: `Bệnh nhân đã có lịch trình "${apptProc?.name}" vào lúc ${appt.startTime}.`, level: 1 });
       }
 
-      // Bỏ qua kiểm tra trùng lịch bệnh nhân nếu một trong hai lịch trình là độc lập (hoặc thuộc Xét nghiệm/CĐHA/PHCN), nhưng vẫn cảnh báo nếu cả hai đều là độc lập
-      if (!isEitherSupport && ((!currentProc?.isIndependent && !apptProc?.isIndependent) || (currentProc?.isIndependent && apptProc?.isIndependent))) {
+      // Quy tắc trùng giờ trên bệnh nhân:
+      // - Thủ thuật khoa lâm sàng TRÙNG với Xét nghiệm / CĐHA / PHCN => PHẢI cảnh báo (level 1) và tìm giờ trống tránh.
+      //   (Áp dụng cả khi danh mục XN/CĐHA từng gắn isIndependent: true trong dữ liệu cũ.)
+      // - Chỉ bỏ qua trùng giờ khi cùng là Xét nghiệm (isBothLab - lấy mẫu cùng lượt),
+      //   hoặc khi 1 bên là thủ thuật độc lập ngoài 3 khoa trên (ví dụ Sắc thuốc).
+      const shouldSkipForIndependent =
+        !isTimeOnlySupportDept &&
+        !isApptSupport &&
+        Boolean(currentProc?.isIndependent) !== Boolean(apptProc?.isIndependent);
+
+      if (!isBothLab && !shouldSkipForIndependent) {
         const currentRest = newApptData?.restMinutes ?? currentProc?.restMinutes ?? 0;
         const apptRest = appt.restMinutes ?? apptProc?.restMinutes ?? 0;
         

@@ -1853,6 +1853,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
   const getBarColor = (index: number, status: string, hasWarning: boolean, hasConflict: boolean, isIndependent: boolean = false, isCurrentDept: boolean = true, isCrossDeptSupport: boolean = false) => {
       if (!isCurrentDept) {
         if (isCrossDeptSupport) {
+          if (hasConflict) return `bg-rose-500 border-rose-600 text-white animate-blink shadow-[0_0_15px_rgba(244,63,94,0.55)] font-extrabold`;
           return 'bg-teal-50 border-teal-300/80 text-teal-900 font-extrabold shadow-sm shadow-teal-100/30';
         }
         return 'bg-slate-50 border-slate-250 text-slate-400 opacity-40 grayscale-[0.5]';

@@ -2764,7 +2764,6 @@ export default async function handler(req: IncomingMessage & { body?: any }, res
             mainBusyStart: 0,
             mainBusyEnd: 0,
             deptId: spec.deptId,
-            ...(spec.deptId === 'dept_xetnghiem' || spec.deptId === 'dept_cdha' ? { isIndependent: true } : {}),
           };
           const { error: procErr } = await supabase
             .from('procedures')
