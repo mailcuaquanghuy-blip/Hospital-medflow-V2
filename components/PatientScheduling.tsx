@@ -934,6 +934,8 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
     return earliest.startTime;
   }, [patientAppointments]);
 
+  const TIMELINE_LABEL_COL_WIDTH = 132;
+
   useEffect(() => {
     if (selectedPatientId && timelineContainerRef.current) {
       if (patientAppointments.length > 0) {
@@ -947,15 +949,15 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
         
         // Scroll directly to the earliest appointment (reset top to 0 when switching dept/patient)
         timelineContainerRef.current.scrollTo({
-          left: Math.max(0, leftPosition - 100),
+          left: Math.max(0, leftPosition - 24),
           top: 0,
           behavior: 'smooth'
         });
       } else {
         // If no appointments, scroll to 8:00 AM (8 * 60 = 480 mins)
-        const leftPosition = (8 * 60) * pixelsPerMinute;
+        const leftPosition = (8 * 60 - patientTimeRange.start * 60) * pixelsPerMinute;
         timelineContainerRef.current.scrollTo({
-          left: Math.max(0, leftPosition - 100),
+          left: Math.max(0, leftPosition - 24),
           top: 0,
           behavior: 'smooth'
         });
@@ -2808,7 +2810,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                             onClick={() => {
                               if (!timelineContainerRef.current) return;
                               const sMin = timeStringToMinutes(sa.startTime);
-                              const targetLeft = Math.max(0, (sMin - patientTimeRange.start * 60) * pixelsPerMinute - 80);
+                              const targetLeft = Math.max(0, (sMin - patientTimeRange.start * 60) * pixelsPerMinute - 24);
                               const targetTop = Math.max(0, sa.rowIndex * 190 - 20);
                               timelineContainerRef.current.scrollTo({
                                 left: targetLeft,
@@ -2836,16 +2838,224 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                 })()}
                 {/* Unified Timeline & Detail View */}
                 <div className="flex-1 relative overflow-hidden flex flex-col">
+                    {(() => {
+                      const timelineGridWidth = Math.max((patientTimeRange.end - patientTimeRange.start) * 60 * pixelsPerMinute + 80, 800);
+                      const timelineCanvasHeight = Math.max(480, (Math.max(-1, ...patientTimelineItems.map(a => a.rowIndex)) + 1) * 190 + 100);
+                      return (
                     <div ref={timelineContainerRef} className="flex-1 overflow-auto relative scrollbar-thin">
-                        <div className="relative min-h-full" style={{ width: Math.max((patientTimeRange.end - patientTimeRange.start) * 60 * pixelsPerMinute + 80, 800) }}>
+                        <div className="relative flex min-h-full" style={{ width: TIMELINE_LABEL_COL_WIDTH + timelineGridWidth }}>
+                            {/* Sticky Left Column: Short Procedure Name & Time Labels */}
+                            <div
+                              className="sticky left-0 z-40 shrink-0 bg-white/95 backdrop-blur border-r border-slate-200/90 shadow-[3px_0_10px_rgba(15,23,42,0.04)] flex flex-col"
+                              style={{ width: TIMELINE_LABEL_COL_WIDTH }}
+                            >
+                              <div className="h-10 sticky top-0 z-50 bg-white/95 backdrop-blur border-b border-slate-200/80 shadow-sm flex items-center justify-center px-2">
+                                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400 select-none">
+                                  Thủ thuật
+                                </span>
+                              </div>
+                              <div className="py-8 relative" style={{ height: timelineCanvasHeight }}>
+                                {patientTimelineItems.map((item) => {
+                                  const top = item.rowIndex * 190 + 20;
+                                  const cardHeight = 146;
+
+                                  if (item.kind === 'EXAM') {
+                                    const ex = item.exam;
+                                    const isWeekend =
+                                      ex.examKind === 'WEEKEND_SAT' ||
+                                      ex.examKind === 'WEEKEND_SUN' ||
+                                      !ex.isBusyBlocking ||
+                                      (ex.sourceTime || '').endsWith(':01') ||
+                                      (ex.sourceTime || '').endsWith(':02');
+                                    const attError = getDoctorExamAttendanceConflict(ex, attendanceRecords, staff);
+                                    const procConflicts = getDoctorExamProcedureConflicts(ex, activeApptsToday, procedures, patients);
+                                    const hasAttError = Boolean(attError);
+                                    const hasProcConflict = procConflicts.length > 0;
+                                    const shortTag =
+                                      ex.examKind === 'ADMISSION'
+                                        ? 'VV'
+                                        : ex.examKind === 'HEAD_REVIEW'
+                                        ? 'TK'
+                                        : ex.examKind === 'DISCHARGE'
+                                        ? 'RV'
+                                        : ex.examKind === 'WEEKEND_SAT'
+                                        ? 'T7'
+                                        : ex.examKind === 'WEEKEND_SUN'
+                                        ? 'CN'
+                                        : 'KB';
+                                    const timeLabel = isWeekend ? ex.startTime : `${ex.startTime} - ${ex.endTime}`;
+                                    const examLabel = getDoctorExamKindLabel(ex.examKind);
+                                    const cardStyle = hasAttError
+                                      ? 'bg-rose-50 border-rose-400 text-rose-800'
+                                      : hasProcConflict
+                                      ? 'bg-amber-50 border-amber-400 text-amber-900'
+                                      : isWeekend
+                                      ? 'bg-slate-50 border-dashed border-slate-300 text-slate-600'
+                                      : ex.examKind === 'ADMISSION'
+                                      ? 'bg-indigo-50/70 border-indigo-300 text-indigo-900'
+                                      : ex.examKind === 'HEAD_REVIEW'
+                                      ? 'bg-violet-50/70 border-violet-300 text-violet-900'
+                                      : ex.examKind === 'DISCHARGE'
+                                      ? 'bg-amber-50/70 border-amber-300 text-amber-900'
+                                      : 'bg-sky-50/70 border-sky-300 text-sky-900';
+                                    const badgeStyle = hasAttError
+                                      ? 'bg-rose-500 text-white'
+                                      : hasProcConflict
+                                      ? 'bg-amber-500 text-white'
+                                      : isWeekend
+                                      ? 'bg-slate-200 text-slate-600'
+                                      : ex.examKind === 'ADMISSION'
+                                      ? 'bg-indigo-100 text-indigo-800'
+                                      : ex.examKind === 'HEAD_REVIEW'
+                                      ? 'bg-violet-100 text-violet-800'
+                                      : ex.examKind === 'DISCHARGE'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-sky-100 text-sky-800';
+                                    return (
+                                      <div
+                                        key={`lbl_${item.id}`}
+                                        className="absolute inset-x-2 flex items-center"
+                                        style={{ top, height: cardHeight }}
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (!timelineContainerRef.current) return;
+                                            const sMin = timeStringToMinutes(ex.startTime);
+                                            const targetLeft = Math.max(0, (sMin - patientTimeRange.start * 60) * pixelsPerMinute - 24);
+                                            timelineContainerRef.current.scrollTo({ left: targetLeft, behavior: 'smooth' });
+                                          }}
+                                          className={`w-full rounded-xl border px-2 py-2 flex flex-col items-center justify-center gap-1 text-center shadow-2xs transition-all cursor-pointer hover:shadow-sm active:scale-[0.98] ${cardStyle}`}
+                                          title={`${examLabel} (${timeLabel})\nBS: ${ex.staffName}${attError ? `\nLỖI: ${attError}` : ''}\nNhấn để cuộn tới thẻ`}
+                                        >
+                                          <div className="flex items-center justify-center gap-1 w-full">
+                                            <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-black uppercase tracking-tight leading-none ${badgeStyle}`}>
+                                              {shortTag}
+                                            </span>
+                                            <span className="text-[9px] font-bold uppercase tracking-tight opacity-75">
+                                              HIS
+                                            </span>
+                                          </div>
+                                          <span className="text-[11px] font-extrabold leading-tight line-clamp-2 w-full">
+                                            {examLabel.charAt(0).toUpperCase() + examLabel.slice(1)}
+                                          </span>
+                                          <span className="font-mono text-[10.5px] font-black tabular-nums leading-none whitespace-nowrap pt-0.5 border-t border-current/15 w-full">
+                                            {timeLabel}
+                                          </span>
+                                        </button>
+                                      </div>
+                                    );
+                                  }
+
+                                  const appt = item.appt;
+                                  const proc = procedures.find(pr => pr.id === appt.procedureId);
+                                  const isDragging = dragState?.id === appt.id;
+                                  const displayStart = isDragging ? minutesToTimeString(Math.round(dragState.currentStartMin)) : appt.startTime;
+                                  const displayEnd = isDragging ? minutesToTimeString(Math.round(dragState.currentStartMin + dragState.duration)) : appt.endTime;
+                                  const dynamicConflictDetails = allDynamicConflicts.get(appt.id) || [];
+                                  const hasConflict = dynamicConflictDetails.some(c => c.level === 1);
+                                  const hasWarning = dynamicConflictDetails.some(c => c.level === 2);
+                                  const procDeptId = proc?.deptId || appt.deptId;
+                                  const procDept = DEPARTMENTS.find(d => d.id === procDeptId);
+                                  const isCrossDeptSupport = !isSupportDept && procDeptId !== currentDept.id && procDept?.type === DepartmentType.SUPPORT;
+                                  const isTimeOnlySupportAppt =
+                                    procDeptId === 'dept_xetnghiem' ||
+                                    procDeptId === 'dept_phcn' ||
+                                    procDeptId === 'dept_cdha';
+                                  const isWaitingKtv = !isTimeOnlySupportAppt && !appt.staffId && appt.status === 'PENDING';
+                                  const deptShortTag =
+                                    procDeptId === 'dept_phcn' ? 'PHCN' :
+                                    procDeptId === 'dept_cdha' ? 'CĐHA' :
+                                    procDeptId === 'dept_xetnghiem' ? 'XN' :
+                                    procDeptId === 'dept_duoc' ? 'Dược' :
+                                    null;
+                                  const abbrev = getAbbreviation(proc?.name || '??');
+                                  const procName = proc?.name || 'Đã xóa';
+
+                                  const cardStyle = hasConflict
+                                    ? 'bg-rose-50 border-rose-500 text-rose-800 shadow-rose-100'
+                                    : hasWarning
+                                    ? 'bg-amber-50 border-amber-400 text-amber-900'
+                                    : isCrossDeptSupport
+                                    ? 'bg-teal-50/80 border-teal-300 text-teal-900'
+                                    : isWaitingKtv
+                                    ? 'bg-amber-50/50 border-dashed border-amber-400 text-amber-900'
+                                    : appt.deptId === currentDept.id
+                                    ? 'bg-sky-50/70 border-sky-300 text-sky-950'
+                                    : 'bg-slate-50 border-slate-200 text-slate-500';
+                                  const badgeStyle = hasConflict
+                                    ? 'bg-rose-500 text-white'
+                                    : hasWarning
+                                    ? 'bg-amber-500 text-white'
+                                    : isCrossDeptSupport
+                                    ? 'bg-teal-100 text-teal-800'
+                                    : isWaitingKtv
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : appt.deptId === currentDept.id
+                                    ? 'bg-sky-100 text-sky-800'
+                                    : 'bg-slate-200 text-slate-600';
+
+                                  return (
+                                    <div
+                                      key={`lbl_${item.id}`}
+                                      className="absolute inset-x-2 flex items-center"
+                                      style={{ top, height: cardHeight }}
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          if (!timelineContainerRef.current) return;
+                                          const sMin = timeStringToMinutes(appt.startTime);
+                                          const targetLeft = Math.max(0, (sMin - patientTimeRange.start * 60) * pixelsPerMinute - 24);
+                                          timelineContainerRef.current.scrollTo({ left: targetLeft, behavior: 'smooth' });
+                                        }}
+                                        className={`w-full rounded-xl border px-2 py-2 flex flex-col items-center justify-center gap-1 text-center shadow-2xs transition-all cursor-pointer hover:shadow-sm active:scale-[0.98] ${cardStyle}`}
+                                        title={`${procName}${procDept ? ` — ${procDept.name}` : ''}\n${displayStart} - ${displayEnd}\nNhấn để cuộn tới thẻ`}
+                                      >
+                                        <div className="flex items-center justify-center gap-1 w-full">
+                                          <span className={`px-1.5 py-0.5 rounded-md text-[11px] font-black uppercase tracking-tight leading-none ${badgeStyle}`}>
+                                            {abbrev}
+                                          </span>
+                                          {isCrossDeptSupport && deptShortTag && (
+                                            <span className={`text-[9px] font-black uppercase leading-none ${hasConflict ? 'text-rose-700' : 'text-teal-700'}`}>
+                                              {deptShortTag}
+                                            </span>
+                                          )}
+                                          {hasConflict && (
+                                            <AlertCircle size={12} className="text-rose-600 shrink-0" />
+                                          )}
+                                        </div>
+                                        <span className="text-[11px] font-extrabold leading-tight line-clamp-2 w-full">
+                                          {procName}
+                                        </span>
+                                        <span className="font-mono text-[10.5px] font-black tabular-nums leading-none whitespace-nowrap pt-0.5 border-t border-current/15 w-full">
+                                          {displayStart} - {displayEnd}
+                                        </span>
+                                      </button>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            {/* Right Timeline Grid */}
+                            <div className="relative shrink-0" style={{ width: timelineGridWidth }}>
                             <div className="h-10 sticky top-0 bg-white/95 backdrop-blur z-30 border-b border-slate-200/80 shadow-sm">
                               {renderTimeLabels(patientTimeRange.start, patientTimeRange.end)}
                             </div>
                             
                             <div 
                                 className="py-8 relative z-10 px-4" 
-                                style={{ height: Math.max(480, (Math.max(-1, ...patientTimelineItems.map(a => a.rowIndex)) + 1) * 190 + 100) }}
+                                style={{ height: timelineCanvasHeight }}
                             >
+                                {/* Subtle horizontal row guide lines */}
+                                {patientTimelineItems.map((guideItem) => (
+                                  <div
+                                    key={`guide_${guideItem.id}`}
+                                    className="absolute inset-x-0 border-b border-slate-100 pointer-events-none"
+                                    style={{ top: guideItem.rowIndex * 190 + 188 }}
+                                  />
+                                ))}
                                 {patientTimelineItems.map((item, idx) => {
                                     if (item.kind === 'EXAM') {
                                       const ex = item.exam;
@@ -3159,8 +3369,11 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                     );
                                 })}
                             </div>
+                            </div>
                         </div>
                     </div>
+                      );
+                    })()}
 
                     {/* Nút Thêm chỉ định / Tải mẫu phóng to (ẩn tại Xét nghiệm, CĐHA, PHCN vì đồng bộ hoàn toàn qua Extension) */}
                     {selectedPatient &&
