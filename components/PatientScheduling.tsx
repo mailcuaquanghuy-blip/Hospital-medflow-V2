@@ -3129,7 +3129,7 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                             <div
                                               className={`rounded-2xl border-2 shadow-lg flex flex-col overflow-hidden transition-all bg-white cursor-default ${borderCls}`}
                                               style={{ width: cardWidth, height: cardHeight }}
-                                              title={`${attError ? `LỖI: ${attError}\n` : ''}${displayTitle}\nBS: ${ex.staffName}\nGiờ gốc HIS: ${ex.sourceTime} (${formatDate(ex.sourceDate)})${ex.hisRecordId ? `\nSố phiếu: ${ex.hisRecordId}` : ''}${isWeekend ? '\nPhiếu cuối tuần — chỉ biểu thị, không chặn giờ' : `\nChặn giờ BS: ${ex.startTime}–${ex.endTime} (${ex.durationMinutes}p)${(ex.examKind === 'ADMISSION' || ex.examKind === 'DAILY') ? '\nChặn trước — thủ thuật phải thực hiện sau giờ khám này' : ''}`}${ex.note ? `\nGhi chú: ${ex.note}` : ''}`}
+                                              title={`${attError ? `LỖI: ${attError}\n` : ''}${displayTitle}\nBS: ${ex.staffName}\nGiờ gốc HIS: ${ex.sourceTime} (${formatDate(ex.sourceDate)})${ex.hisRecordId ? `\nSố phiếu: ${ex.hisRecordId}` : ''}${isWeekend ? '\nPhiếu cuối tuần — chỉ biểu thị, không chặn giờ' : `\nChặn giờ BS: ${ex.startTime}–${ex.endTime} (${ex.durationMinutes}p)${(ex.examKind === 'ADMISSION' || ex.examKind === 'DAILY') ? '\nChặn trước — thủ thuật phải thực hiện sau giờ khám này' : ''}${ex.examKind === 'DISCHARGE' ? '\nChặn sau — thủ thuật phải xong trước giờ khám ra viện này' : ''}`}${ex.note ? `\nGhi chú: ${ex.note}` : ''}`}
                                             >
                                               <div className={`px-3 py-1.5 flex items-center justify-between border-b ${headerCls}`}>
                                                 <div className="flex items-center gap-2 overflow-hidden mr-1">
@@ -3176,6 +3176,11 @@ export const PatientScheduling: React.FC<PatientSchedulingProps> = ({
                                                       {(ex.examKind === 'ADMISSION' || ex.examKind === 'DAILY') && (
                                                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-bold">
                                                           <Lock size={11} /> Chặn trước
+                                                        </span>
+                                                      )}
+                                                      {ex.examKind === 'DISCHARGE' && (
+                                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 text-[11px] font-bold">
+                                                          <Lock size={11} /> Chặn sau
                                                         </span>
                                                       )}
                                                       <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-100 text-[11px] font-bold">

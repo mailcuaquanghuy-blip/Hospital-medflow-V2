@@ -2060,6 +2060,11 @@ export const Timeline: React.FC<TimelineProps> = ({
                                       <Lock size={9} /> Chặn trước
                                     </span>
                                   )}
+                                  {hisExamBlock?.examKind === 'DISCHARGE' && (
+                                    <span className="inline-flex items-center gap-0.5 text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-md border bg-rose-50 text-rose-700 border-rose-200" title="Thủ thuật chặn sau — thủ thuật tại khoa phải xong trước">
+                                      <Lock size={9} /> Chặn sau
+                                    </span>
+                                  )}
                                   <span className={`text-[9px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded-md border shrink-0 ${
                                     isWeekendExam
                                       ? 'bg-white text-slate-500 border-dashed border-slate-300'

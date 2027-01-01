@@ -234,7 +234,7 @@ export interface DoctorExamProcedureConflictItem {
   procedureName: string;
   startTime: string;
   endTime: string;
-  reason: 'DOCTOR_BUSY' | 'PREREQ';
+  reason: 'DOCTOR_BUSY' | 'PREREQ' | 'POSTREQ';
   message: string;
 }
 
@@ -302,6 +302,27 @@ export const getDoctorExamProcedureConflicts = (
         endTime: appt.endTime,
         reason: 'PREREQ',
         message: `Thủ thuật "${procName}" (${appt.startTime}–${appt.endTime}) trước/chưa qua lịch chặn trước (${getDoctorExamKindLabel(block.examKind)} ${block.startTime}–${block.endTime})`,
+      });
+      continue;
+    }
+
+    // 1b) Post-requisite check: DISCHARGE (RV) must happen after patient's non-independent procedures in same dept
+    if (
+      block.examKind === 'DISCHARGE' &&
+      appt.patientId === block.patientId &&
+      !proc?.isIndependent &&
+      (!procDeptId || procDeptId === block.deptId) &&
+      aEnd >= bStart
+    ) {
+      seenApptIds.add(appt.id);
+      results.push({
+        apptId: appt.id,
+        patientName: pName,
+        procedureName: procName,
+        startTime: appt.startTime,
+        endTime: appt.endTime,
+        reason: 'POSTREQ',
+        message: `Thủ thuật "${procName}" (${appt.startTime}–${appt.endTime}) sau/chưa xong trước lịch chặn sau (${getDoctorExamKindLabel(block.examKind)} ${block.startTime}–${block.endTime})`,
       });
       continue;
     }
@@ -1289,7 +1310,9 @@ export const checkConflict = (
       b => b && b.isBusyBlocking && b.date === newDate
     );
     if (blockingExamBlocks.length > 0) {
-      // 1) Prerequisite rule: ADMISSION & DAILY exams act like isPreRequisite ("chặn trước — phải thực hiện đầu tiên")
+      // 1) Prerequisite & post-requisite rules:
+      //    - ADMISSION & DAILY act as "chặn trước" (procedures must start after the exam ends)
+      //    - DISCHARGE (RV) acts as "chặn sau" (procedures must finish before the discharge exam starts)
       // for non-independent procedures of the SAME patient in the SAME department.
       if (patientId && patientId !== 'temp_p' && !currentProc?.isIndependent) {
         const procDeptIdForExam = currentProc?.deptId || newApptData?.deptId || '';
@@ -1310,6 +1333,25 @@ export const checkConflict = (
               level: 1,
             });
             conflictUntilMin = Math.max(conflictUntilMin || 0, bEnd + 1);
+          }
+        }
+
+        const postreqBlocks = blockingExamBlocks.filter(
+          b =>
+            b.patientId === patientId &&
+            b.examKind === 'DISCHARGE' &&
+            (!procDeptIdForExam || b.deptId === procDeptIdForExam)
+        );
+        for (const block of postreqBlocks) {
+          const bStart = timeStringToMinutes(block.startTime);
+          const bEnd = timeStringToMinutes(block.endTime);
+          if (bEnd <= bStart) continue;
+          if (endMin >= bStart) {
+            const kindLabel = getDoctorExamKindLabel(block.examKind);
+            conflictDetails.push({
+              message: `Khoa có lịch chặn sau (${kindLabel} ${block.startTime}-${block.endTime}), thủ thuật phải xong trước.`,
+              level: 1,
+            });
           }
         }
       }
