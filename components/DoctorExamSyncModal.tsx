@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { addDays, format, parseISO, startOfMonth, endOfMonth, isValid } from 'date-fns';
 import {
   Stethoscope, X, RefreshCw, CheckCircle2, AlertTriangle, Code2, Copy, Check,
@@ -90,6 +90,7 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
   const [showBridgeGuide, setShowBridgeGuide] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [alsoUpdateDischargeTimes, setAlsoUpdateDischargeTimes] = useState(false);
+  const lastAppliedBatchRef = useRef<number | null>(null);
 
   const isDischargeMode = syncScope === 'DISCHARGE';
 
@@ -127,15 +128,20 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
     return updates;
   }, [isDischargeMode, syncPlan, patientById]);
 
-  // Sync scope when modal opens or when an incoming batch specifies a scope
+  // Sync scope when modal opens or when a NEW incoming batch explicitly specifies a scope
   useEffect(() => {
     if (!isOpen) return;
-    if (incomingBatch?.syncScope === 'DISCHARGE' || incomingBatch?.syncScope === 'TREATMENT') {
-      setSyncScope(incomingBatch.syncScope);
-    } else if (!hasRequested) {
+    if (incomingBatch && incomingBatch.receivedAt !== lastAppliedBatchRef.current) {
+      lastAppliedBatchRef.current = incomingBatch.receivedAt;
+      if (incomingBatch.syncScope === 'DISCHARGE' || incomingBatch.syncScope === 'TREATMENT') {
+        setSyncScope(incomingBatch.syncScope);
+      }
+      return;
+    }
+    if (!incomingBatch && !hasRequested) {
       setSyncScope(initialScope);
     }
-  }, [isOpen, initialScope, incomingBatch?.syncScope]);
+  }, [isOpen, initialScope, incomingBatch?.receivedAt, incomingBatch?.syncScope, hasRequested]);
 
   // Sync default dates whenever modal opens fresh
   useEffect(() => {
@@ -155,6 +161,7 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
   // Reset local state when modal closes
   useEffect(() => {
     if (isOpen) return;
+    lastAppliedBatchRef.current = null;
     setHasRequested(false);
     setIsWaitingTimedOut(false);
     setDateError(null);
@@ -176,7 +183,10 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
     setSaveSuccessMsg(null);
     setSaveError(null);
     setPreviewFilter('ACTIONABLE');
-    onRequestReset?.();
+    // Keep already-received incomingBatch so switching tabs immediately re-analyzes it (e.g. syncing skipped RV rows in 1 click)
+    if (!incomingBatch) {
+      onRequestReset?.();
+    }
   };
 
   // Timeout notice if extension doesn't reply within 5s after user clicks sync
@@ -210,10 +220,8 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
       ? incomingBatch.toDate
       : toDate;
 
-    const effScope: DoctorExamSyncScope =
-      incomingBatch.syncScope === 'DISCHARGE' || incomingBatch.syncScope === 'TREATMENT'
-        ? incomingBatch.syncScope
-        : syncScope;
+    // Always analyze using the currently selected tab so users can switch to DISCHARGE to pick up skipped RV sheets
+    const effScope: DoctorExamSyncScope = syncScope;
 
     (async () => {
       try {
@@ -710,6 +718,30 @@ export const DoctorExamSyncModal: React.FC<DoctorExamSyncModalProps> = ({
                     <span>
                       Phát hiện <strong>{attendanceErrorCount}</strong> phiếu bác sĩ khám trùng ngày/buổi nghỉ (đã loại trừ phiếu cuối tuần đuôi :01/:02). Vui lòng kiểm tra trước khi lưu.
                     </span>
+                  </div>
+                );
+              })()}
+
+              {!isDischargeMode && (() => {
+                const skippedRvCount = syncPlan.results.filter(
+                  r => r.status === 'skipped' && r.reason && r.reason.includes('Phiếu ra viện (RV)')
+                ).length;
+                if (skippedRvCount === 0) return null;
+                return (
+                  <div className="px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2 font-bold">
+                      <LogOut size={15} className="text-rose-600 shrink-0" />
+                      <span>
+                        Phát hiện <strong>{skippedRvCount}</strong> phiếu ra viện (RV) trong dữ liệu vừa nhận đang tạm bỏ qua ở tab Điều trị.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchScope('DISCHARGE')}
+                      className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-black uppercase tracking-wide shadow-2xs transition-all cursor-pointer active:scale-95 whitespace-nowrap"
+                    >
+                      Chuyển sang đồng bộ RV
+                    </button>
                   </div>
                 );
               })()}

@@ -495,11 +495,15 @@ const App: React.FC = () => {
       } else if (msg.type === 'MEDFLOW_SYNC_DOCTOR_EXAMS' || msg.type === 'MEDFLOW_SYNC_DISCHARGE_EXAMS') {
         const exams = Array.isArray(msg.exams) ? msg.exams : (Array.isArray(msg.data) ? msg.data : null);
         if (exams) {
-          const resolvedScope: DoctorExamSyncScope =
+          const explicitScope: DoctorExamSyncScope | undefined =
             msg.type === 'MEDFLOW_SYNC_DISCHARGE_EXAMS' || msg.syncScope === 'DISCHARGE'
               ? 'DISCHARGE'
-              : 'TREATMENT';
-          setDoctorExamSyncScope(resolvedScope);
+              : msg.syncScope === 'TREATMENT'
+              ? 'TREATMENT'
+              : undefined;
+          if (explicitScope) {
+            setDoctorExamSyncScope(explicitScope);
+          }
           setDoctorExamSyncBridgeStatus({
             status: 'received',
             extensionDetected: true,
@@ -507,7 +511,7 @@ const App: React.FC = () => {
           });
           setDoctorExamSyncIncomingBatch({
             exams,
-            syncScope: resolvedScope,
+            syncScope: explicitScope,
             fromDate: typeof msg.fromDate === 'string' ? msg.fromDate : undefined,
             toDate: typeof msg.toDate === 'string' ? msg.toDate : undefined,
             deptId: typeof msg.deptId === 'string' ? msg.deptId : undefined,
@@ -520,7 +524,7 @@ const App: React.FC = () => {
             (event.source as Window | null)?.postMessage?.({
               type: 'MEDFLOW_SYNC_DOCTOR_EXAMS_ACK',
               requestId: msg.requestId,
-              syncScope: resolvedScope,
+              syncScope: explicitScope,
               receivedCount: exams.length
             }, window.location.origin);
           } catch (e) {}
@@ -543,8 +547,15 @@ const App: React.FC = () => {
       const detail = (event as CustomEvent).detail;
       const exams = Array.isArray(detail?.exams) ? detail.exams : null;
       if (!exams) return;
-      const resolvedScope: DoctorExamSyncScope = detail?.syncScope === 'DISCHARGE' ? 'DISCHARGE' : 'TREATMENT';
-      setDoctorExamSyncScope(resolvedScope);
+      const explicitScope: DoctorExamSyncScope | undefined =
+        detail?.syncScope === 'DISCHARGE'
+          ? 'DISCHARGE'
+          : detail?.syncScope === 'TREATMENT'
+          ? 'TREATMENT'
+          : undefined;
+      if (explicitScope) {
+        setDoctorExamSyncScope(explicitScope);
+      }
       setDoctorExamSyncBridgeStatus({
         status: 'received',
         extensionDetected: true,
@@ -552,7 +563,7 @@ const App: React.FC = () => {
       });
       setDoctorExamSyncIncomingBatch({
         exams,
-        syncScope: resolvedScope,
+        syncScope: explicitScope,
         fromDate: typeof detail.fromDate === 'string' ? detail.fromDate : undefined,
         toDate: typeof detail.toDate === 'string' ? detail.toDate : undefined,
         deptId: typeof detail.deptId === 'string' ? detail.deptId : undefined,
